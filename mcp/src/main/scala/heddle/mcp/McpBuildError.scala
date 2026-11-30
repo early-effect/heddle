@@ -13,6 +13,7 @@ enum McpBuildError(val message: String) extends HeddleError:
   case DuplicateTool(name: ToolName)   extends McpBuildError(s"two tools are named ${name.value}")
   case DuplicateResource(uri: String)  extends McpBuildError(s"two resources have the uri $uri")
   case NoSuchTool(name: ToolName)      extends McpBuildError(s"no operation is named ${name.value}")
+  case ReadOnlyStepUp(name: ToolName)  extends McpBuildError(s"${name.value} is read-only, so it takes no step-up")
   case DuplicateEvent(name: EventName) extends McpBuildError(s"two events are named ${name.value}")
   case BadReplay                    extends McpBuildError("a replay window needs at least one event and a positive age")
   case EventSchema(name: EventName) extends McpBuildError(s"${name.value} needs an object schema")

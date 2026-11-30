@@ -1,5 +1,7 @@
 package heddle.mcp.server
 
+import scala.annotation.unused
+
 import heddle.endpoint.{BodyCodec, BodyError, BoundOp, Hint, OpArgs, OpArgsError, Payload, SchemaJson}
 import heddle.error.HeddleError
 import heddle.http.header.Headers
@@ -13,6 +15,11 @@ import zio.{Chunk, ZIO}
 trait ToolCall[-R]:
   def tool: Tool
   def call(args: Json.Obj, headers: Headers): ZIO[R, Nothing, CallToolResult]
+
+  /** `meta` is the request `_meta`. The default ignores it. A step-up tool does not. */
+  def call(args: Json.Obj, headers: Headers, @unused meta: Json.Obj): ZIO[R, Nothing, CallToolResult] =
+    call(args, headers)
+end ToolCall
 
 object ToolCall:
   def apply[R](t: Tool)(run: (Json.Obj, Headers) => ZIO[R, Nothing, CallToolResult]): ToolCall[R] =

@@ -145,12 +145,12 @@ final class Engine[-R](
       case (ClientRequest.Discover, Era.Stateless)          => ZIO.right(discover)
       case (ClientRequest.Initialize(_, _, _), Era.Session) =>
         ZIO.right(Envelope.initialize(server, capabilities, instructions))
-      case (ClientRequest.Ping, _)                 => ZIO.right(Envelope.complete())
-      case (ClientRequest.ListTools(_), _)         => ZIO.right(listTools)
-      case (ClientRequest.CallTool(name, args), _) =>
+      case (ClientRequest.Ping, _)                       => ZIO.right(Envelope.complete())
+      case (ClientRequest.ListTools(_), _)               => ZIO.right(listTools)
+      case (ClientRequest.CallTool(name, args, meta), _) =>
         byName.get(name) match
           case None       => ZIO.left(RpcError.InvalidParams(s"Unknown tool: ${name.value}"))
-          case Some(tool) => tool.call(args, headers).map(r => Right(Envelope.complete(encoded(r))))
+          case Some(tool) => tool.call(args, headers, meta).map(r => Right(Envelope.complete(encoded(r))))
       case (ClientRequest.ListResources(_), _) =>
         ZIO.right(listed("resources", Json.Arr(offer.resources.map(r => encoded(r.resource)))))
       case (ClientRequest.ListResourceTemplates(_), _) =>

@@ -1,5 +1,6 @@
 package heddle.mcp.protocol
 
+import zio.Chunk
 import zio.json.ast.Json
 
 /** One JSON-RPC 2.0 message. `method` stays a string here; [[ClientRequest]] gives requests their types. */
@@ -65,11 +66,18 @@ object Message:
 
   /** A 2026-07-28 request: the params carry `_meta` naming the revision and the client's capabilities. */
   def stateless(id: RequestId, req: ClientRequest, capabilities: Json.Obj = Json.Obj()): Message.Request =
+    val carried = req.params.get("_meta") match
+      case Some(o: Json.Obj) =>
+        o.fields.filterNot((key, _) => key == RequestMeta.VersionKey || key == RequestMeta.ClientCapsKey)
+      case _ => Chunk.empty
     val meta = Json.Obj(
-      RequestMeta.VersionKey    -> Json.Str(ProtocolVersion.Current.value),
-      RequestMeta.ClientCapsKey -> capabilities,
+      carried ++ Chunk(
+        RequestMeta.VersionKey    -> Json.Str(ProtocolVersion.Current.value),
+        RequestMeta.ClientCapsKey -> capabilities,
+      )
     )
-    new Message.Request(id, req.method, Json.Obj(req.params.fields :+ ("_meta" -> meta)))
+    val fields = req.params.fields.filterNot(_._1 == "_meta") :+ ("_meta" -> meta)
+    new Message.Request(id, req.method, Json.Obj(fields))
 
   /** The request for `era`: stateless requests carry `_meta`, session requests do not. */
   def in(era: Era, id: RequestId, req: ClientRequest, capabilities: Json.Obj = Json.Obj()): Message.Request =
