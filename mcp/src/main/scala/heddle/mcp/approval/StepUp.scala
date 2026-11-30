@@ -32,15 +32,23 @@ object StepUp:
 
   val Ttl: Duration = 60.seconds
 
-  val ApprovalRequired = "approval_required"
-  val NotConfigured    = "step_up_not_configured"
-  val Expired          = "step_up_expired"
-  val Replay           = "step_up_replay"
-  val Unknown          = "step_up_unknown"
-  val Mismatch         = "step_up_mismatch"
-  val Invalid          = "step_up_invalid"
-  val Malformed        = "step_up_malformed"
-  val Unavailable      = "step_up_unavailable"
+  val ApprovalRequired  = "approval_required"
+  val NotConfigured     = "step_up_not_configured"
+  val Expired           = "step_up_expired"
+  val Replay            = "step_up_replay"
+  val Unknown           = "step_up_unknown"
+  val Mismatch          = "step_up_mismatch"
+  val Invalid           = "step_up_invalid"
+  val Malformed         = "step_up_malformed"
+  val Unavailable       = "step_up_unavailable"
+  val BadSignature      = "step_up_bad_signature"
+  val Origin            = "step_up_origin"
+  val RpId              = "step_up_rp_id"
+  val UserPresent       = "step_up_user_present"
+  val UserVerified      = "step_up_user_verified"
+  val Counter           = "step_up_counter"
+  val UnknownCredential = "step_up_unknown_credential"
+  val Challenge         = "step_up_challenge"
 
   def armed(tool: Tool): Boolean =
     tool.meta.flatMap(_.get(ApprovalKey)).contains(Json.Str(Mark))
@@ -130,6 +138,14 @@ object StepUp:
   private def takeCode(fault: ChallengeFault): String = issueCode(fault)
 
   private def verifyCode(fault: WebAuthnFault): String = fault match
-    case WebAuthnFault.NotConfigured => NotConfigured
-    case WebAuthnFault.Invalid       => Invalid
+    case WebAuthnFault.NotConfigured     => NotConfigured
+    case WebAuthnFault.Invalid           => Invalid
+    case WebAuthnFault.Challenge         => Challenge
+    case WebAuthnFault.Origin            => Origin
+    case WebAuthnFault.RpId              => RpId
+    case WebAuthnFault.UserPresent       => UserPresent
+    case WebAuthnFault.UserVerified      => UserVerified
+    case WebAuthnFault.UnknownCredential => UnknownCredential
+    case WebAuthnFault.BadSignature      => BadSignature
+    case WebAuthnFault.Counter           => Counter
 end StepUp

@@ -346,9 +346,10 @@ with `challenge`, `expiresAt`, and `argsHash`. The next call sends `_meta."rocks
 as `{challenge, assertion}`. A mismatch leaves the challenge open. A malformed value does not mint
 a replacement. Replay, expiry, and an unknown challenge are their own result codes.
 
-Verification is a [[heddle.mcp.approval.WebAuthnVerifier]] service. This build has no WebAuthn
-library on the classpath, so [[heddle.mcp.approval.WebAuthnVerifier.notConfigured]] refuses every
-assertion after the challenge is spent. The reference host does not collect an assertion. An
+Verification is a [[heddle.mcp.approval.WebAuthnVerifier]] service.
+[[heddle.mcp.approval.WebAuthnVerifier.notConfigured]] stays the default and refuses every
+assertion after the challenge is spent. `Passkeys.verifier` replaces it when `heddle-oauth` is on
+the classpath and checks an ES256 assertion. The reference host does not collect an assertion. An
 external client completes the ceremony on `tools/call`.
 """,
       exampleZIO {

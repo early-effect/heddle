@@ -22,7 +22,7 @@ How-to lives in [The hub](the-hub.html) and [Domain is data](domain-is-data.html
 | `heddle-mcp-protocol` | zio-json | MCP wire types and codecs: JSON-RPC messages, requests, tools, results, resources |
 | `heddle-mcp` | heddle, heddle-mcp-protocol | MCP 2026-07-28 over `Api` / `BoundOp` (HTTP/stdio also answer 2025-11-25 `initialize`). Events: poll and signed webhooks. `Mcp#principal` reads the caller after the event is declared |
 | `heddle-mcp-apps` | heddle-mcp | [MCP Apps](mcp-apps.html): sheds of typed grants, `ui://` views, `_meta.ui`, and the policy a host clamps |
-| `heddle-oauth` | heddle | JOSE, resource server, OAuth client, OIDC provider |
+| `heddle-oauth` | heddle, heddle-mcp | JOSE, resource server, OAuth client, OIDC provider, ES256 passkey assertions |
 | `heddle-brotli` | heddle | RFC 7932 `br` encoder / decoder (no JNI) |
 
 `import heddle.*` is a curated facade over `heddle.http`, `heddle.route`, `heddle.endpoint`,
@@ -40,6 +40,8 @@ packages. Datastar `readSignals` is an extension on `Request`.
 | `Client` | pooled HTTP/1.1 | `fetch` | pooled HTTP/1.1 (`getaddrinfo`, verified OpenSSL) |
 | `Files` | nio | `node:fs` + `SafePath` | nio + `SafePath` |
 | Digest / RS256 | `java.security` | `node:crypto` | OpenSSL |
+| ES256 (P-256 verify) | `java.security` | unavailable | unavailable |
+| Passkey credential file | yes | no (`Unavailable`) | no module |
 | MCP HTTP + stdio | yes | yes | yes |
 | MCP event webhook POST | yes | no (`Unavailable`) | no (`Unavailable`) |
 | MCP subscription file | yes | no (`Unavailable`) | no (`Unavailable`) |
@@ -165,6 +167,7 @@ the message.
 | `ToolName.from`, `ExtensionId.from` | `ToolNameError`, `ExtensionIdError` |
 | `UiUri.from`, `Origin.from` | `UiUriError`, `OriginError` |
 | `Jose.verify`, `Jose.parseJwks` | `JoseError`, carried by `OAuthError.InvalidToken` |
+| `Passkeys.verifier`, `CoseKey.p256` | `WebAuthnFault`, `CoseError` |
 | `Rsa`, `Jose.sign` | `RsaError`, carried by `OAuthError.Crypto` |
 
 A literal checks the same rules at compile time: `ToolName("no spaces")` does not compile, and

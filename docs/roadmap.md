@@ -2,6 +2,10 @@
 
 Follow-up after the 0.1 feature-complete stack. Status: **Next**, **Later**, **Out**.
 
+## Done
+
+- ES256 WebAuthn assertion verification for MCP Apps step-up (`P256` on the JVM, `heddle.oauth.passkey`). Registration as a `UserStore` authenticator is still later.
+
 ## Next: saferis provider stores
 
 Published `heddle-oauth-saferis` (`oauth-saferis/`), on the root aggregate, depends on `heddle-oauth` + `rocks.earlyeffect::saferis`. `heddle-oauth` stays free of a SQL client.
@@ -32,7 +36,7 @@ Memory and File remain optional provided impls. Bringing your own `ProviderStore
 - Device authorization UI completion, PAR, JAR, JWE id_tokens, DCR, back-channel logout.
 - CIBA, DPoP, FAPI 2.0 / JARM as a profile.
 - `tls_client_auth` when the bind exposes a peer certificate.
-- WebAuthn / passkeys as a `UserStore` authenticator.
+- WebAuthn registration as a `UserStore` authenticator. Assertion checks for step-up are done.
 - Admin UI for users/clients.
 - File-backed JSON stores as the default for `oauth/run`.
 

@@ -72,7 +72,7 @@ url = "http://localhost:8080/mcp"
 | `heddle-mcp-apps` | heddle-mcp | MCP Apps: sheds of typed grants, `ui://` views, `_meta.ui`, and the policy a host clamps |
 | `heddle-mcp-apps-host` | heddle-mcp-apps | JVM / JS host adapters |
 | `heddle-mcp-apps-frame` | heddle-mcp-apps-host | JS frame adapter |
-| `heddle-oauth` | heddle | JOSE, resource server, OAuth client, OIDC provider |
+| `heddle-oauth` | heddle, heddle-mcp | JOSE, resource server, OAuth client, OIDC provider, ES256 passkey assertions |
 | `heddle-brotli` | heddle | RFC 7932 `br` encoder / decoder (no JNI) |
 | `heddle-opentelemetry` | heddle, zio-opentelemetry | JVM tracing adapter |
 

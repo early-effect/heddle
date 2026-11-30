@@ -119,7 +119,7 @@ export heddle.endpoint.{
 }
 export heddle.sse.{SseField, SseFieldError}
 export heddle.auth.Auth
-export heddle.crypto.{Digest, Rsa, RsaKey, RsaPublic}
+export heddle.crypto.{Digest, P256, P256Public, Rsa, RsaKey, RsaPublic}
 export BytesLength.*
 export heddle.server.{Compressor, Decompressor, Files, Http2Config, Tls}
 export heddle.client.{Authority, CallFailure, Client, ClientError, TargetError}
