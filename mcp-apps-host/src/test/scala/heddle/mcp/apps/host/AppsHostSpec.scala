@@ -429,7 +429,7 @@ object AppsHostSpec extends ZIOSpecDefault:
         interrupted <- Promise.make[Nothing, Unit]
         gate = new ConsentGate:
           def decide(request: ConsentRequest): UIO[ConsentOutcome] =
-            asked.offer(request) *> ZIO.never.onInterrupt(interrupted.succeed(()))
+            (asked.offer(request) *> ZIO.never).onInterrupt(interrupted.succeed(()))
         (v, served, count, _) <- raw(gate)
         _     <- v.port.send(Message.Request(RequestId.Num(1), "tools/call", Json.Obj("name" -> Json.Str("inc"))))
         _     <- asked.take
