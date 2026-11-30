@@ -1,7 +1,7 @@
 package heddle.mcp.apps.host
 
 import heddle.mcp.apps.UiUri
-import heddle.mcp.protocol.ToolName
+import heddle.mcp.protocol.{CanonicalArgs, ToolName}
 import zio.json.*
 import zio.json.ast.Json
 import zio.{Chunk, IO, Ref, Scope, Semaphore, UIO, ULayer, ZIO, ZLayer}
@@ -15,6 +15,13 @@ enum GrantStoreError:
   case Unwritable(kind: String)
   case Unavailable
   case Capacity(limit: Int)
+
+  /** The file is the pre-pattern array. It is not loaded: those rows meant any arguments. */
+  case Legacy
+
+  /** `version` is present and is not [[heddle.mcp.apps.host.GrantSnapshot.Version]]. */
+  case UnsupportedVersion(version: Int)
+end GrantStoreError
 
 /** How long a remembered grant lives. `Session` dies with the scope that remembered it. `UntilRevoked` stays until
   * [[heddle.mcp.apps.host.GrantStore.revoke]] and, on a file store, across a restart.
@@ -33,53 +40,87 @@ object GrantLifetime:
     case "untilRevoked" => Some(UntilRevoked)
     case _              => None
 
-/** One server, view, and tool. Arguments are not part of the key: a later call of the same tool is the same grant. */
+/** One server, view, and tool. The pattern is the rest of the grant: a call matches only when its canonical arguments
+  * satisfy that pattern.
+  */
 final case class GrantKey(server: ServerName, view: UiUri, tool: ToolName)
 
-/** One row of a [[heddle.mcp.apps.host.GrantSnapshot]]. */
-final case class StoredGrant(key: GrantKey, lifetime: GrantLifetime)
+/** One stored answer. Two patterns for the same server, view, and tool are two grants. */
+final case class StoredGrant(key: GrantKey, lifetime: GrantLifetime, pattern: GrantPattern)
 
-/** The grants a file store writes. Only `untilRevoked` rows are durable. A `session` row is dropped when the file is
-  * loaded, because the scope that remembered it is gone. The JSON array is `{server, view, tool, lifetime}`.
+private[host] final case class GrantId(key: GrantKey, pattern: GrantPattern)
+
+/** The grants a file store writes. Version [[Version]] is `{version, grants}` and each grant carries its pattern. A
+  * file with no version, and the old JSON array, is [[heddle.mcp.apps.host.GrantStoreError.Legacy]]: those rows named
+  * no arguments, and loading them would allow any call. Any other version is
+  * [[heddle.mcp.apps.host.GrantStoreError.UnsupportedVersion]]. Only `untilRevoked` rows are kept on load.
   */
 object GrantSnapshot:
+  val Version: Int = 1
+
   def encode(grants: Vector[StoredGrant]): String =
     Json
-      .Arr(Chunk.fromIterable(grants.map { grant =>
-        Json.Obj(
-          "server"   -> Json.Str(grant.key.server.value),
-          "view"     -> Json.Str(grant.key.view.value),
-          "tool"     -> Json.Str(grant.key.tool.value),
-          "lifetime" -> Json.Str(grant.lifetime.wire),
-        )
-      }))
+      .Obj(
+        "version" -> Json.Num(Version),
+        "grants"  -> Json.Arr(Chunk.fromIterable(grants.map(row))),
+      )
       .toJson
 
   def decode(raw: String): Either[GrantStoreError, Vector[StoredGrant]] =
     if raw.trim.isEmpty then Right(Vector.empty)
     else
       raw.fromJson[Json] match
-        case Left(_)               => Left(GrantStoreError.Undecodable)
-        case Right(Json.Arr(rows)) =>
-          rows.foldLeft[Either[GrantStoreError, Vector[StoredGrant]]](Right(Vector.empty)) { (acc, row) =>
-            acc.flatMap { soFar =>
-              one(row).flatMap { grant =>
-                if soFar.exists(_.key == grant.key) then Left(GrantStoreError.Undecodable)
-                else Right(soFar :+ grant)
-              }
+        case Left(_)              => Left(GrantStoreError.Undecodable)
+        case Right(_: Json.Arr)   => Left(GrantStoreError.Legacy)
+        case Right(obj: Json.Obj) => versioned(obj)
+        case Right(_)             => Left(GrantStoreError.Undecodable)
+
+  private def versioned(obj: Json.Obj): Either[GrantStoreError, Vector[StoredGrant]] =
+    obj.get("version") match
+      case None              => Left(GrantStoreError.Legacy)
+      case Some(Json.Num(n)) =>
+        val version = scala.math.BigDecimal(n)
+        if version.isWhole && version.isValidInt then
+          version.toInt match
+            case Version => grants(obj)
+            case other   => Left(GrantStoreError.UnsupportedVersion(other))
+        else Left(GrantStoreError.Undecodable)
+      case Some(_) => Left(GrantStoreError.Undecodable)
+
+  private def grants(obj: Json.Obj): Either[GrantStoreError, Vector[StoredGrant]] =
+    obj.get("grants") match
+      case Some(Json.Arr(rows)) =>
+        rows.foldLeft[Either[GrantStoreError, Vector[StoredGrant]]](Right(Vector.empty)) { (acc, row) =>
+          acc.flatMap { soFar =>
+            one(row).flatMap { grant =>
+              val id = GrantId(grant.key, grant.pattern.normalized)
+              if soFar.exists(stored => GrantId(stored.key, stored.pattern.normalized) == id) then
+                Left(GrantStoreError.Undecodable)
+              else Right(soFar :+ grant)
             }
           }
-        case Right(_) => Left(GrantStoreError.Undecodable)
+        }
+      case _ => Left(GrantStoreError.Undecodable)
+
+  private def row(grant: StoredGrant): Json =
+    Json.Obj(
+      "server"   -> Json.Str(grant.key.server.value),
+      "view"     -> Json.Str(grant.key.view.value),
+      "tool"     -> Json.Str(grant.key.tool.value),
+      "lifetime" -> Json.Str(grant.lifetime.wire),
+      "pattern"  -> GrantPattern.toJson(grant.pattern),
+    )
 
   private def one(row: Json): Either[GrantStoreError, StoredGrant] =
     row match
       case obj: Json.Obj =>
         for
-          server <- text(obj, "server").flatMap(s => ServerName.from(s).left.map(_ => GrantStoreError.Undecodable))
-          view   <- text(obj, "view").flatMap(s => UiUri.from(s).left.map(_ => GrantStoreError.Undecodable))
-          tool   <- text(obj, "tool").flatMap(s => ToolName.from(s).left.map(_ => GrantStoreError.Undecodable))
-          life   <- text(obj, "lifetime").flatMap(s => GrantLifetime.fromWire(s).toRight(GrantStoreError.Undecodable))
-        yield StoredGrant(GrantKey(server, view, tool), life)
+          server  <- text(obj, "server").flatMap(s => ServerName.from(s).left.map(_ => GrantStoreError.Undecodable))
+          view    <- text(obj, "view").flatMap(s => UiUri.from(s).left.map(_ => GrantStoreError.Undecodable))
+          tool    <- text(obj, "tool").flatMap(s => ToolName.from(s).left.map(_ => GrantStoreError.Undecodable))
+          life    <- text(obj, "lifetime").flatMap(s => GrantLifetime.fromWire(s).toRight(GrantStoreError.Undecodable))
+          pattern <- obj.get("pattern").map(GrantPattern.fromJson).getOrElse(Left(GrantStoreError.Undecodable))
+        yield StoredGrant(GrantKey(server, view, tool), life, pattern.normalized)
       case _ => Left(GrantStoreError.Undecodable)
 
   private def text(obj: Json.Obj, name: String): Either[GrantStoreError, String] =
@@ -95,8 +136,11 @@ end GrantSnapshot
   * the newest.
   */
 trait GrantStore:
-  def held(key: GrantKey): IO[GrantStoreError, Option[GrantLifetime]]
-  def remember(key: GrantKey, lifetime: GrantLifetime): ZIO[Scope, GrantStoreError, Unit]
+  /** The lifetime of a grant for `key` whose pattern admits the canonical form of `arguments`, if there is one.
+    * Until-revoked wins when both a session grant and an until-revoked grant admit the call.
+    */
+  def covers(key: GrantKey, arguments: Json.Obj): IO[GrantStoreError, Option[GrantLifetime]]
+  def remember(key: GrantKey, lifetime: GrantLifetime, pattern: GrantPattern): ZIO[Scope, GrantStoreError, Unit]
   def revoke(key: GrantKey): IO[GrantStoreError, Unit]
 
 object GrantStore:
@@ -157,26 +201,40 @@ object GrantStore:
       capacity: Int,
       journal: Journal,
       rows: Ref[Vector[StoredGrant]],
-      live: Ref[Map[GrantKey, Row]],
+      live: Ref[Map[GrantId, Row]],
       permit: Semaphore,
       closed: Ref[Boolean],
   ) extends GrantStore:
     def seal: UIO[Unit] = closed.set(true)
 
-    def held(key: GrantKey): IO[GrantStoreError, Option[GrantLifetime]] =
-      lock(rows.get.map(_.find(_.key == key).map(_.lifetime)))
+    def covers(key: GrantKey, arguments: Json.Obj): IO[GrantStoreError, Option[GrantLifetime]] =
+      val canonical = CanonicalArgs.obj(arguments)
+      lock {
+        rows.get.map { current =>
+          val hits = current.filter(grant => grant.key == key && grant.pattern.admits(canonical))
+          hits.find(_.lifetime == GrantLifetime.UntilRevoked).orElse(hits.headOption).map(_.lifetime)
+        }
+      }
 
-    def remember(key: GrantKey, lifetime: GrantLifetime): ZIO[Scope, GrantStoreError, Unit] =
+    def remember(key: GrantKey, lifetime: GrantLifetime, pattern: GrantPattern): ZIO[Scope, GrantStoreError, Unit] =
+      val stored = pattern.normalized
       ZIO.scopeWith { scope =>
-        lock(admit(key, lifetime)).flatMap { added =>
-          if added then scope.addFinalizer(release(key)) else ZIO.unit
+        lock(admit(key, lifetime, stored)).flatMap { added =>
+          if added then scope.addFinalizer(release(GrantId(key, stored))) else ZIO.unit
         }
       }
 
     def revoke(key: GrantKey): IO[GrantStoreError, Unit] =
       lock {
         closed.get.flatMap { done =>
-          if done then ZIO.unit else erase(key)
+          if done then ZIO.unit
+          else
+            rows.get.flatMap { current =>
+              val ids = current.collect {
+                case grant if grant.key == key => GrantId(grant.key, grant.pattern.normalized)
+              }
+              ZIO.foreachDiscard(ids)(erase)
+            }
         }
       }
 
@@ -185,32 +243,36 @@ object GrantStore:
         for
           kept    <- Ref.make(true)
           retains <- Ref.make(0)
-          _       <- live.update(_ + (grant.key -> new Row(kept, retains)))
+          _       <- live.update(_ + (GrantId(grant.key, grant.pattern.normalized) -> new Row(kept, retains)))
         yield ()
       }
 
-    private def admit(key: GrantKey, lifetime: GrantLifetime): IO[GrantStoreError, Boolean] =
+    private def admit(key: GrantKey, lifetime: GrantLifetime, pattern: GrantPattern): IO[GrantStoreError, Boolean] =
+      val id = GrantId(key, pattern)
       closed.get.flatMap { done =>
         if done then ZIO.succeed(false)
         else
           rows.get.flatMap { current =>
-            current.find(_.key == key) match
+            current.find(grant => GrantId(grant.key, grant.pattern.normalized) == id) match
               case Some(existing) =>
                 val nextLife =
                   if existing.lifetime == GrantLifetime.UntilRevoked || lifetime == GrantLifetime.UntilRevoked then
                     GrantLifetime.UntilRevoked
                   else GrantLifetime.Session
-                val next = current.map(grant => if grant.key == key then grant.copy(lifetime = nextLife) else grant)
-                commit(next) *> bump(key, nextLife == GrantLifetime.UntilRevoked).as(true)
+                val next = current.map { grant =>
+                  if GrantId(grant.key, grant.pattern.normalized) == id then grant.copy(lifetime = nextLife)
+                  else grant
+                }
+                commit(next) *> bump(id, nextLife == GrantLifetime.UntilRevoked).as(true)
               case None if current.length >= capacity =>
                 ZIO.fail(GrantStoreError.Capacity(capacity))
               case None =>
-                commit(current :+ StoredGrant(key, lifetime)) *>
-                  bump(key, lifetime == GrantLifetime.UntilRevoked).as(true)
+                commit(current :+ StoredGrant(key, lifetime, pattern)) *>
+                  bump(id, lifetime == GrantLifetime.UntilRevoked).as(true)
           }
       }
 
-    private def bump(key: GrantKey, keep: Boolean): UIO[Unit] =
+    private def bump(key: GrantId, keep: Boolean): UIO[Unit] =
       live.get.flatMap { map =>
         map.get(key) match
           case Some(row) => row.retains.update(_ + 1) *> row.kept.update(already => already || keep)
@@ -222,7 +284,7 @@ object GrantStore:
             yield ()
       }
 
-    private def release(key: GrantKey): UIO[Unit] =
+    private def release(key: GrantId): UIO[Unit] =
       lock {
         live.get.flatMap { map =>
           map.get(key) match
@@ -236,9 +298,11 @@ object GrantStore:
         }
       }.catchAll(_ => ZIO.unit)
 
-    private def erase(key: GrantKey): IO[GrantStoreError, Unit] =
+    private def erase(id: GrantId): IO[GrantStoreError, Unit] =
       rows.get.flatMap { current =>
-        if current.exists(_.key == key) then commit(current.filterNot(_.key == key)) *> live.update(_ - key)
+        if current.exists(grant => GrantId(grant.key, grant.pattern.normalized) == id) then
+          commit(current.filterNot(grant => GrantId(grant.key, grant.pattern.normalized) == id)) *>
+            live.update(_ - id)
         else ZIO.unit
       }
 
@@ -254,7 +318,7 @@ object GrantStore:
     def make(capacity: Int, journal: Journal, initial: Vector[StoredGrant]): UIO[Book] =
       for
         rows   <- Ref.make(initial)
-        live   <- Ref.make(Map.empty[GrantKey, Row])
+        live   <- Ref.make(Map.empty[GrantId, Row])
         permit <- Semaphore.make(1)
         closed <- Ref.make(false)
         book = new Book(capacity, journal, rows, live, permit, closed)

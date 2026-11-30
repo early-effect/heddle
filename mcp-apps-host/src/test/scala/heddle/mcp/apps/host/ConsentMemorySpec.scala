@@ -16,11 +16,30 @@ object ConsentMemorySpec extends ZIOSpecDefault:
   private val outcomes = Gen.fromIterable(ConsentOutcome.values)
 
   /** An `ask` that answers `outcome` and counts how often it was asked. */
-  private def asking(outcome: ConsentOutcome): UIO[(ConsentRequest => UIO[ConsentOutcome], Ref[Int])] =
-    Ref.make(0).map(n => ((_: ConsentRequest) => n.update(_ + 1).as(outcome), n))
+  private def asking(outcome: ConsentOutcome): UIO[(ConsentRequest => UIO[ConsentAnswer], Ref[Int])] =
+    Ref.make(0).map(n => ((_: ConsentRequest) => n.update(_ + 1).as(ConsentAnswer(outcome)), n))
 
   def spec = suite("ConsentMemory")(
-    test("once the user allows a call for the session, the same call is allowed without asking again") {
+    test("the same canonical arguments are allowed without asking again") {
+      val request = ConsentRequest(
+        ServerName("counter"),
+        UiUri("ui://counter/view"),
+        ToolName("inc"),
+        Json.Obj("n" -> Json.Num(1), "repo" -> Json.Str("heddle")),
+      )
+      val again = request.copy(arguments = Json.Obj("repo" -> Json.Str("heddle"), "n" -> Json.Num(1.0)))
+      ZIO.scoped {
+        for
+          memory       <- ConsentMemory.make
+          (ask, times) <- asking(ConsentOutcome.AllowForSession)
+          gate = memory.gate(ask)
+          first  <- gate.decide(request)
+          second <- gate.decide(again)
+          n      <- times.get
+        yield assertTrue(first == ConsentOutcome.AllowForSession, second == ConsentOutcome.AllowForSession, n == 1)
+      }
+    },
+    test("different arguments are asked again") {
       check(requests) { request =>
         ZIO.scoped {
           for
@@ -30,7 +49,7 @@ object ConsentMemorySpec extends ZIOSpecDefault:
             first  <- gate.decide(request)
             second <- gate.decide(request.copy(arguments = Json.Obj("n" -> Json.Num(2))))
             n      <- times.get
-          yield assertTrue(first == ConsentOutcome.AllowForSession, second == ConsentOutcome.AllowForSession, n == 1)
+          yield assertTrue(first == ConsentOutcome.AllowForSession, second == ConsentOutcome.AllowForSession, n == 2)
         }
       }
     },
@@ -50,7 +69,7 @@ object ConsentMemorySpec extends ZIOSpecDefault:
         }
       }
     },
-    test("what is remembered is that server, view, and tool, and nothing else") {
+    test("what is remembered is that server, view, tool, and exact arguments") {
       check(requests, requests) { (allowed, other) =>
         ZIO.scoped {
           for
@@ -91,7 +110,7 @@ object ConsentMemorySpec extends ZIOSpecDefault:
             (ask, times) <- asking(ConsentOutcome.AllowUntilRevoked)
             gate = memory.gate(ask)
             first  <- gate.decide(request)
-            second <- gate.decide(request.copy(arguments = Json.Obj("n" -> Json.Num(2))))
+            second <- gate.decide(request)
             _      <- gate.revoke(request.server, request.view, request.tool)
             _      <- gate.decide(request)
             n      <- times.get
@@ -138,6 +157,44 @@ object ConsentMemorySpec extends ZIOSpecDefault:
           yield assertTrue(n == 2)
         }
       }
+    },
+    test("a pattern is stored only when it admits the call, and a later call must satisfy it") {
+      val request = ConsentRequest(
+        ServerName("counter"),
+        UiUri("ui://counter/view"),
+        ToolName("inc"),
+        Json.Obj("repo" -> Json.Str("heddle")),
+      )
+      val wider = request.copy(arguments = Json.Obj("n" -> Json.Num(2), "repo" -> Json.Str("heddle")))
+      val other = request.copy(arguments = Json.Obj("repo" -> Json.Str("other")))
+      FieldPath.from(Chunk("repo")) match
+        case None       => ZIO.succeed(assertTrue(false))
+        case Some(path) =>
+          val admitted = GrantPattern.Match(NonEmptyChunk.single(ArgMatcher.Eq(path, Json.Str("heddle"))))
+          val refused  = GrantPattern.Match(NonEmptyChunk.single(ArgMatcher.Eq(path, Json.Str("nope"))))
+          ZIO.scoped {
+            for
+              memory <- ConsentMemory.make
+              asks   <- Ref.make(0)
+              ask = (_: ConsentRequest) =>
+                asks.updateAndGet(_ + 1).map {
+                  case 1 => ConsentAnswer(ConsentOutcome.AllowForSession, Some(refused))
+                  case _ => ConsentAnswer(ConsentOutcome.AllowForSession, Some(admitted))
+                }
+              gate = memory.gate(ask)
+              first  <- gate.decide(request)
+              second <- gate.decide(request)
+              third  <- gate.decide(wider)
+              fourth <- gate.decide(other)
+              n      <- asks.get
+            yield assertTrue(
+              first == ConsentOutcome.AllowForSession,
+              second == ConsentOutcome.AllowForSession,
+              third == ConsentOutcome.AllowForSession,
+              fourth == ConsentOutcome.AllowForSession,
+              n == 3,
+            )
+          }
     },
     test("a store at capacity does not stick a new grant") {
       val first  = ConsentRequest(ServerName("counter"), UiUri("ui://counter/view"), ToolName("inc"), Json.Obj())

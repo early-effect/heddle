@@ -79,7 +79,10 @@ object RemoteFrameSpec extends ZIOSpecDefault:
         sent      <- toBrowser.take
         _         <- toHost.shutdown
         outcome   <- waiting.join
-      yield assertTrue(sent == FrameEvent.Ask(1, incAsk), outcome == ConsentOutcome.Unavailable),
+      yield assertTrue(
+        sent == FrameEvent.Ask(1, incAsk),
+        outcome == ConsentAnswer(ConsentOutcome.Unavailable),
+      ),
   )
 
   private val codec = suite("FrameEvent")(

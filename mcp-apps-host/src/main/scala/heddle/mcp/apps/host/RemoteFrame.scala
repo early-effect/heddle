@@ -22,7 +22,7 @@ enum FrameEvent:
   case Resize(heightPx: Double)
   case OpenLink(url: String)
   case Ask(id: Long, request: ConsentRequest)
-  case Answer(id: Long, outcome: ConsentOutcome)
+  case Answer(id: Long, outcome: ConsentOutcome, pattern: Option[GrantPattern] = None)
 
 object FrameEvent:
   /** JSON-RPC, embedded as its wire object. Not a derived codec: `Message` is not a sum zio-json can write. */
@@ -40,7 +40,7 @@ final class RemoteFrame private (
     send: FrameEvent => IO[McpError, Unit],
     val port: ViewPort,
     val frame: ViewFrame,
-    val ask: ConsentRequest => UIO[ConsentOutcome],
+    val ask: ConsentRequest => UIO[ConsentAnswer],
 ):
   /** Tells the browser what to frame, then serves `mount` until the stream ends. */
   def serve(mount: Mount): ZIO[Scope & ConsentMemory & Audit, McpError, Mounted] =
@@ -62,19 +62,19 @@ object RemoteFrame:
   ): URIO[Scope, RemoteFrame] =
     for
       fromView <- Queue.unbounded[Message]
-      answers  <- Ref.make(Map.empty[Long, Promise[Nothing, ConsentOutcome]])
+      answers  <- Ref.make(Map.empty[Long, Promise[Nothing, ConsentAnswer]])
       next     <- Ref.make(0L)
       closed   <- Promise.make[Nothing, Unit]
       stop = closed.succeed(()).unit *> answers
         .getAndSet(Map.empty)
-        .flatMap(pending => ZIO.foreachDiscard(pending.values)(_.succeed(ConsentOutcome.Unavailable)))
+        .flatMap(pending => ZIO.foreachDiscard(pending.values)(_.succeed(ConsentAnswer(ConsentOutcome.Unavailable))))
       _ <- incoming
         .foreach {
-          case FrameEvent.FromView(message)   => fromView.offer(message).unit
-          case FrameEvent.Answer(id, outcome) =>
+          case FrameEvent.FromView(message)            => fromView.offer(message).unit
+          case FrameEvent.Answer(id, outcome, pattern) =>
             answers
               .modify(pending => (pending.get(id), pending - id))
-              .flatMap(ZIO.foreachDiscard(_)(_.succeed(outcome)))
+              .flatMap(ZIO.foreachDiscard(_)(_.succeed(ConsentAnswer(outcome, pattern))))
           case _ => ZIO.unit
         }
         .catchAll(_ => ZIO.unit)
@@ -86,14 +86,14 @@ object RemoteFrame:
       ask = (request: ConsentRequest) =>
         for
           id      <- next.updateAndGet(_ + 1)
-          waiting <- Promise.make[Nothing, ConsentOutcome]
+          waiting <- Promise.make[Nothing, ConsentAnswer]
           _       <- answers.update(_.updated(id, waiting))
           _       <- ZIO.whenZIO(closed.isDone)(
-            answers.update(_ - id) *> waiting.succeed(ConsentOutcome.Unavailable)
+            answers.update(_ - id) *> waiting.succeed(ConsentAnswer(ConsentOutcome.Unavailable))
           )
           sent <- send(FrameEvent.Ask(id, request)).either
           _    <- ZIO.when(sent.isLeft)(
-            answers.update(_ - id) *> waiting.succeed(ConsentOutcome.Unavailable)
+            answers.update(_ - id) *> waiting.succeed(ConsentAnswer(ConsentOutcome.Unavailable))
           )
           outcome <- waiting.await
         yield outcome

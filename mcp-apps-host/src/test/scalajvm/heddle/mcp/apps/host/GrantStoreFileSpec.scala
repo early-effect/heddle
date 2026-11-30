@@ -79,18 +79,18 @@ object GrantStoreFileSpec extends ZIOSpecDefault:
     test("a file over capacity keeps the newest until-revoked grants and drops session rows") {
       withFile { path =>
         val rows = Vector(
-          StoredGrant(inc, GrantLifetime.Session),
-          StoredGrant(reset, GrantLifetime.UntilRevoked),
-          StoredGrant(hop, GrantLifetime.UntilRevoked),
+          StoredGrant(inc, GrantLifetime.Session, GrantPattern.exact(Json.Obj())),
+          StoredGrant(reset, GrantLifetime.UntilRevoked, GrantPattern.exact(Json.Obj())),
+          StoredGrant(hop, GrantLifetime.UntilRevoked, GrantPattern.exact(Json.Obj())),
         )
         for
           _    <- write(path, GrantSnapshot.encode(rows))
           held <- ZIO
             .serviceWithZIO[GrantStore] { store =>
               for
-                session <- store.held(inc)
-                older   <- store.held(reset)
-                newer   <- store.held(hop)
+                session <- store.covers(inc, Json.Obj())
+                older   <- store.covers(reset, Json.Obj())
+                newer   <- store.covers(hop, Json.Obj())
                 raw     <- ZIO.attempt(Files.readString(Path.of(path)))
               yield (session, older, newer, GrantSnapshot.decode(raw))
             }
@@ -99,7 +99,7 @@ object GrantStoreFileSpec extends ZIOSpecDefault:
           held._1.isEmpty,
           held._2.isEmpty,
           held._3.contains(GrantLifetime.UntilRevoked),
-          held._4 == Right(Vector(StoredGrant(hop, GrantLifetime.UntilRevoked))),
+          held._4 == Right(Vector(StoredGrant(hop, GrantLifetime.UntilRevoked, GrantPattern.exact(Json.Obj())))),
         )
       }
     },
@@ -109,6 +109,21 @@ object GrantStoreFileSpec extends ZIOSpecDefault:
           _      <- write(path, "nope")
           opened <- ZIO.service[GrantStore].provide(GrantStore.file(path, 4)).either
         yield assertTrue(opened == Left(GrantStoreError.Undecodable))
+      }
+    },
+    test("an old grant array is refused, and a later version is refused") {
+      withFile { path =>
+        val legacy =
+          """[{"server":"counter","view":"ui://counter/view","tool":"inc","lifetime":"untilRevoked"}]"""
+        for
+          _     <- write(path, legacy)
+          old   <- ZIO.service[GrantStore].provide(GrantStore.file(path, 4)).either
+          _     <- write(path, """{"version":2,"grants":[]}""")
+          newer <- ZIO.service[GrantStore].provide(GrantStore.file(path, 4)).either
+        yield assertTrue(
+          old == Left(GrantStoreError.Legacy),
+          newer == Left(GrantStoreError.UnsupportedVersion(2)),
+        )
       }
     },
   ) @@ TestAspect.timeout(60.seconds)
