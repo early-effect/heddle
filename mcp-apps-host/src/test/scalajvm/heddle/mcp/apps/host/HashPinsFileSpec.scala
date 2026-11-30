@@ -11,13 +11,19 @@ object HashPinsFileSpec extends ZIOSpecDefault:
 
   def spec = suite("PinFiles")(
     test("a pin written to disk is what the next layer reads"):
-      ZIO.acquireRelease(ZIO.attempt(Files.createTempDirectory("heddle-pins")))(deleteTree).flatMap { dir =>
-        val path = dir.resolve("pins.json")
-        for
-          first <- ZIO.serviceWithZIO[HashPins](_.check(key, bytes)).provide(HashPins.durable(PinFiles.at(path)))
-          again <- ZIO.serviceWithZIO[HashPins](_.check(key, bytes)).provide(HashPins.durable(PinFiles.at(path)))
-        yield assertTrue(first == PinCheck.FirstSeen, again == PinCheck.Same)
-      }
+      ZIO
+        .acquireRelease(ZIO.attempt {
+          val root = Path.of("target")
+          Files.createDirectories(root)
+          Files.createTempDirectory(root, "heddle-pins")
+        })(deleteTree)
+        .flatMap { dir =>
+          val path = dir.resolve("pins.json")
+          for
+            first <- ZIO.serviceWithZIO[HashPins](_.check(key, bytes)).provide(HashPins.durable(PinFiles.at(path)))
+            again <- ZIO.serviceWithZIO[HashPins](_.check(key, bytes)).provide(HashPins.durable(PinFiles.at(path)))
+          yield assertTrue(first == PinCheck.FirstSeen, again == PinCheck.Same)
+        }
   )
 
   private def deleteTree(path: Path): UIO[Unit] =
