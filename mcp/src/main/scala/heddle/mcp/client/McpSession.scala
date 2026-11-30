@@ -29,6 +29,12 @@ trait McpSession:
     */
   def notifications: ZStream[Any, McpError, Message.Notification] = ZStream.empty
 
+  /** Subscribes before this effect returns. A notification published afterwards is kept for the stream.
+    * [[notifications]] subscribes only when it is pulled, so a publish in that gap is dropped.
+    */
+  def openNotifications: ZIO[Scope, Nothing, ZStream[Any, McpError, Message.Notification]] =
+    ZIO.succeed(notifications)
+
   final def ping: IO[McpError, Unit] = request(ClientRequest.Ping).unit
 
   /** Every tool, following `nextCursor` to the end. */

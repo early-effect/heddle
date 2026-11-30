@@ -126,7 +126,10 @@ final case class Mount(
       _     <- ended.await.zipRight(calls.close(Exit.unit)).forkScoped
       talk = Mount.Conversation(this, port, frame, gate, audit, state, ended, leaving, pending, logs, calls)
       _ <- talk.drainLogs.forkScoped
-      _ <- server.session.notifications
+      // Subscribe on this fiber. A list change published after `serve` returns must not depend on the
+      // consumer fiber having reached `ZStream.fromHub` yet: a sliding hub drops what nobody has subscribed to.
+      notes <- server.session.openNotifications
+      _     <- notes
         .catchAll(_ => ZStream.empty)
         .filter(talk.forwardNotice)
         .foreach(talk.send)

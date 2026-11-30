@@ -37,6 +37,13 @@ object AppsHostSpec extends ZIOSpecDefault:
   private def refusal(id: Long, denial: Denial): Message =
     Message.Error(Some(RequestId.Num(id)), RpcError.Other(-32000, denial.message, None))
 
+  /** The host forwards on another fiber. A fixed number of yields loses the race when the suite is busy. */
+  private def awaitNote(view: RawView, method: String): UIO[Chunk[String]] =
+    view.notified.flatMap { notes =>
+      if notes.contains(method) then ZIO.succeed(notes)
+      else ZIO.yieldNow *> awaitNote(view, method)
+    }
+
   /** A heddle view on one end of a pair, the host serving the other. */
   private def served(gate: ConsentGate) =
     for
@@ -229,11 +236,7 @@ object AppsHostSpec extends ZIOSpecDefault:
         _                 <- opened.notify("ui/notifications/initialized")
         allowed           <- opened.ask(2, "resources/subscribe", uri)
         _                 <- mcp.toolsChanged
-        seen              <- ZIO
-          .iterate((Chunk.empty[String], 0))((ns, i) => !ns.contains(Notifications.ToolsListChanged) && i < 40) {
-            case (_, i) => opened.notified.zipLeft(ZIO.yieldNow).map(ns => (ns, i + 1))
-          }
-          .map(_._1)
+        seen              <- awaitNote(opened, Notifications.ToolsListChanged)
         subscribed = allowed match
           case Message.Result(_, _) => true
           case _                    => false
