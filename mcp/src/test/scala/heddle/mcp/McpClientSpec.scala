@@ -20,7 +20,7 @@ object McpClientSpec extends ZIOSpecDefault:
     .bind(getItem)(id => if id == 1 then ZIO.succeed(Item(1, "ada")) else ZIO.fail(s"no item $id"))
     .bind(greet)(who => ZIO.succeed(s"hi $who"))
 
-  private val board = ServedResource.text(Resource("ui://shop/board", "board"), "<p>hi</p>")
+  private val board = ServedResource.text(Resource("ui://shop/board", "board"), "<p>hi</p>").public
 
   private val server: IO[NonEmptyChunk[McpBuildError], Mcp[Any]] =
     ZIO.fromEither(Mcp.from(api).flatMap(_.withResources(board)))

@@ -1,8 +1,9 @@
 package heddle.mcp.transport
 
+import heddle.endpoint.Subscription
 import heddle.http.{MediaType, Method, Request, Response, Status}
 import heddle.http.header.Headers
-import heddle.mcp.Session
+import heddle.mcp.{Session, SessionOwner}
 import heddle.mcp.protocol.{Era, Message, Methods, ProtocolVersion, RequestId, RequestMeta, RpcError}
 import heddle.mcp.server.{Engine, Envelope, SessionHub}
 import heddle.route.{PathCodec, Route, Routes}
@@ -26,10 +27,24 @@ object Http:
     val at = literalPath(path.split('/').filter(_.nonEmpty).toList)
     // Order is the Allow list. A different path is a miss. A different method is 405 from the router.
     Routes(
-      Route.from(Method.GET, at, (_, req) => get(hub, req)),
-      Route.from(Method.POST, at, (_, req) => post(engine, hub, req)),
-      Route.from(Method.DELETE, at, (_, req) => delete(hub, req)),
+      Route.from(Method.GET, at, (_, req) => authorized(engine, hub, req)(_ => get(hub, req))),
+      Route.from(Method.POST, at, (_, req) => authorized(engine, hub, req)(owner => post(engine, hub, req, owner))),
+      Route.from(Method.DELETE, at, (_, req) => authorized(engine, hub, req)(_ => delete(hub, req))),
     )
+
+  private def authorized[R](engine: Engine[R], hub: SessionHub, req: Request)(
+      use: Option[SessionOwner] => ZIO[R, Nothing, Response]
+  ): ZIO[R, Nothing, Response] =
+    (for
+      owner <- engine.owner(req.headers)
+      _     <- ZIO.foreachDiscard(req.headers.get(SessionHeader))(id => hub.validate(id, owner))
+    yield owner).foldZIO(error => ZIO.succeed(authenticationRefusal(error)), use)
+
+  private def authenticationRefusal(error: RpcError): Response =
+    error match
+      case _: RpcError.Forbidden => Response.empty(Status.Forbidden)
+      case _: RpcError.Internal  => Response.empty(Status.ServiceUnavailable)
+      case _                     => reply(Message.Error(None, RpcError.InvalidRequest("unknown session")))
 
   private def literalPath(segments: List[String]): PathCodec[Unit] =
     segments.foldLeft[PathCodec[Unit] { type Names = EmptyTuple }](PathCodec.empty) { (path, segment) =>
@@ -56,8 +71,9 @@ object Http:
                       _ => ZIO.succeed(zio.stream.ZStream.empty),
                       queue =>
                         ZIO.succeed(
-                          zio.stream.ZStream.succeed(ServerSentEvent.Heartbeat) ++
-                            zio.stream.ZStream.fromQueue(queue).map(message => ServerSentEvent(message.json.toJson))
+                          (ZStream.succeed(ServerSentEvent.Heartbeat) ++
+                            ZStream.fromQueue(queue).map(message => ServerSentEvent(message.json.toJson)))
+                            .mergeHaltLeft(Sse.heartbeatEvery(Subscription.Heartbeat))
                         ),
                     )
                 }
@@ -72,18 +88,23 @@ object Http:
       .get(SessionHeader)
       .fold(ZIO.succeed(Response.empty(Status.Ok)))(id => hub.close(id).as(Response.empty(Status.Ok)))
 
-  private def post[R](engine: Engine[R], hub: SessionHub, req: Request): ZIO[R, Nothing, Response] =
+  private def post[R](
+      engine: Engine[R],
+      hub: SessionHub,
+      req: Request,
+      owner: Option[SessionOwner],
+  ): ZIO[R, Nothing, Response] =
     req.body.utf8.orElseSucceed("").flatMap { raw =>
       raw.fromJson[Json] match
         case Left(_)     => ZIO.succeed(reply(Message.Error(None, RpcError.ParseError("Parse error"))))
         case Right(json) =>
           Message.decode(json) match
             case Left(err)                       => ZIO.succeed(reply(err))
-            case Right(msg) if session(req, msg) => sessionPost(engine, hub, req, msg)
+            case Right(msg) if session(req, msg) => sessionPost(engine, hub, req, msg, owner)
             case Right(msg)                      =>
               mismatch(req.headers, msg) match
                 case Some(err) => ZIO.succeed(reply(err))
-                case None      => dispatch(engine, hub, req, msg, Era.Stateless, None)
+                case None      => dispatch(engine, hub, req, msg, Era.Stateless, req.headers.get(SessionHeader))
     }
 
   private def session(req: Request, msg: Message): Boolean =
@@ -97,14 +118,18 @@ object Http:
       hub: SessionHub,
       req: Request,
       msg: Message,
+      owner: Option[SessionOwner],
   ): ZIO[R, Nothing, Response] =
     val opening = method(msg).contains(Methods.Initialize)
     if opening then
-      heddle.internal.Ids.uuid.flatMap { raw =>
-        val id = raw.toString
-        hub.open(id) *> engine.respond(msg, req.headers, Era.Session, Some(id)).map { out =>
-          accepted(out).withHeader(Envelope.SessionHeader, id)
-        }
+      engine.respond(msg, req.headers, Era.Session, None).flatMap { out =>
+        (msg, out) match
+          case (_: Message.Request, Some(result: Message.Result)) =>
+            heddle.internal.Ids.uuid.flatMap { raw =>
+              val id = raw.toString
+              hub.open(id, owner).as(reply(result).withHeader(Envelope.SessionHeader, id))
+            }
+          case _ => ZIO.succeed(accepted(out))
       }
     else
       req.headers.get(Envelope.SessionHeader) match

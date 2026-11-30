@@ -104,6 +104,32 @@ object SubscriptionMcpSpec extends ZIOSpecDefault:
         }
       case Right(_) => false
 
+  private def stdioResult =
+    val roundTrip = test("stdio emits the acknowledgement, the event, and the complete result") {
+      ZIO.scoped {
+        for
+          server           <- mcp(_ => ZIO.succeed(ZStream.succeed(Observed(SseField.of(7), Tick(7)))))
+          (client, remote) <- ZIO.acquireRelease(LinePipe.connected) { (client, remote) =>
+            client.close *> remote.close
+          }
+          running <- server.stdio(remote).forkScoped
+          _       <- client.writeLine(stateless(4, ClientRequest.Listen(ToolName("get_ticks"), Json.Obj())).json.toJson)
+          first   <- client.readLine
+          second  <- client.readLine
+          third   <- client.readLine
+          got = List(first, second, third).flatMap(_.flatMap(decoded))
+          _ <- client.close
+          _ <- running.join
+        yield assertTrue(
+          got.length == 3,
+          got.lift(0).exists(acknowledged(_, 4)),
+          got.lift(1).exists(event(_, 4, "7", 7)),
+          got.lift(2).exists(completed(_, 4)),
+        )
+      }
+    }
+    roundTrip @@ TestAspect.timeout(10.seconds)
+
   def spec = suite("subscriptions/listen")(
     test("a stream operation is absent from tools and present in discover"):
       for
@@ -282,26 +308,7 @@ object SubscriptionMcpSpec extends ZIOSpecDefault:
         extra.isEmpty,
       )
     ,
-    test("stdio emits the acknowledgement, the event, and the complete result"):
-      val line =
-        stateless(4, ClientRequest.Listen(ToolName("get_ticks"), Json.Obj())).json.toJson + "\n"
-      val in  = java.io.ByteArrayInputStream(line.getBytes(java.nio.charset.StandardCharsets.UTF_8))
-      val out = java.io.ByteArrayOutputStream()
-      for
-        server <- mcp(_ => ZIO.succeed(ZStream.succeed(Observed(SseField.of(7), Tick(7)))))
-        _      <- server.stdio(in, out)
-      yield
-        val text = String(out.toByteArray, java.nio.charset.StandardCharsets.UTF_8)
-        assertTrue(
-          text.contains(Notifications.SubscriptionsAcknowledged),
-          text.contains(Notifications.OperationEvent),
-          text.contains(RequestMeta.SubscriptionIdKey),
-          text.contains(""""id":"7""""),
-          text.contains(""""n":7"""),
-          text.contains("\"resultType\":\"complete\""),
-          !text.contains("tools/list"),
-        )
-    ,
+    stdioResult,
     test("a session listen keeps the subscription id on the result"):
       for
         server <- mcp(_ => ZIO.succeed(ZStream.succeed(Observed(SseField.of(1), Tick(1)))))

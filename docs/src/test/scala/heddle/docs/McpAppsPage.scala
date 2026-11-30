@@ -361,15 +361,18 @@ external client completes the ceremony on `tools/call`.
         val msg = Message
           .stateless(RequestId.Num(1), ClientRequest.CallTool(ToolName("write"), Json.Obj("path" -> Json.Str("/repo"))))
           .json
-        ZIO.fromEither(built).flatMap { mcp =>
-          mcp.handle(msg).flatMap {
-            case Some(body: Json.Obj) =>
-              body.get("result") match
-                case Some(obj: Json.Obj) => ZIO.fromEither(obj.toJson.fromJson[CallToolResult])
-                case _                    => ZIO.fail("no result")
-            case _ => ZIO.fail("no answer")
+        ZIO
+          .fromEither(built)
+          .flatMap { mcp =>
+            mcp.handle(msg).flatMap {
+              case Some(body: Json.Obj) =>
+                body.get("result") match
+                  case Some(obj: Json.Obj) => ZIO.fromEither(obj.toJson.fromJson[CallToolResult])
+                  case _                   => ZIO.fail("no result")
+              case _ => ZIO.fail("no answer")
+            }
           }
-        }.provide(ChallengeStore.memory, WebAuthnVerifier.notConfigured)
+          .provide(ChallengeStore.memory, WebAuthnVerifier.notConfigured)
       }.assert { result =>
         import heddle.mcp.approval.StepUp
         val error = result.structuredContent.flatMap(_.get("error")).collect { case Json.Str(value) => value }
@@ -383,8 +386,20 @@ each element into the resource and calls [[heddle.mcp.Mcp.resourceUpdated]]. The
 with `resources/read`. Nothing polls, and session facts are not sent as `host-context-changed`.
 
 The host forwards `notifications/resources/updated` only when `serverResources.subscribe` is set.
-That flag is experimental. The spec field is added later. `follow` runs in the caller's scope. Fork
-an unending stream in the server scope so it is interrupted with the server.
+That flag remains experimental. A resource's author must grant access explicitly. The server checks each read,
+subscribe, and unsubscribe against the current request and authenticated owner. Bind the session owner to the
+verified principal your HTTP gate supplies, and publish owner-specific updates with that owner. For a shared URI,
+use a request-aware reader backed by per-owner storage. Each session then reads and receives updates for its own owner.
+`LiveCard.text` holds one shared body; use it for a public resource or one owner's resource. Resource list metadata remains public.
+
+A subscription can acquire resources with `ZIO.acquireRelease`. Explicit unsubscribe, DELETE, and the last GET
+listener disconnecting close its scope. Reconnecting keeps the owner-bound session and requires a fresh subscribe.
+Each stdio connection has its own session and releases its subscriptions when it ends. A denied unsubscribe cannot
+prevent disconnect cleanup. Subscription admission lasts until release; arrange explicit revocation when permissions
+change.
+
+`follow` runs in the caller's scope. Fork an unending producer stream in the server scope so it is interrupted with
+the server. Closing a view releases its subscription resources independently of that shared producer.
 """,
       exampleZIO {
         import heddle.mcp.protocol.{ClientRequest, Message, RequestId, Resource}
@@ -392,7 +407,7 @@ an unending stream in the server scope so it is interrupted with the server.
         val page = Resource("ui://board/bill", "bill", mimeType = Some("text/html"))
         for
           body <- Ref.make("loading")
-          mcp  <- ZIO.fromEither(Mcp.from(Api("notes", "1")).flatMap(_.withResources(LiveCard.text(page, body))))
+          mcp  <- ZIO.fromEither(Mcp.from(Api("notes", "1")).flatMap(_.withResources(LiveCard.text(page, body).public)))
           _    <- LiveCard.follow(mcp, page.uri, body, ZStream(1, 2))(n => s"<p>$n</p>")
           text <- body.get
           raw  <- mcp.handle(Message.stateless(RequestId.Num(1), ClientRequest.ReadResource(page.uri)).json)

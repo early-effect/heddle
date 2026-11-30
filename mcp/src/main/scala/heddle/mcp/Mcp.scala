@@ -54,9 +54,38 @@ final class Mcp[-R] private (
 ):
   private val hub = new SessionHub
 
-  /** Tells every session that subscribed to `uri`. A session that did not subscribe hears nothing. */
+  /** Public broadcasts only reach resources explicitly declared public. */
   def resourceUpdated(uri: String): UIO[Unit] =
-    hub.publish(Message.Notification(Notifications.ResourceUpdated, Json.Obj("uri" -> Json.Str(uri))), Some(uri))
+    ZIO
+      .when(offer.resources.exists(r => r.resource.uri == uri && r.publicAccess)) {
+        hub.publish(Message.Notification(Notifications.ResourceUpdated, Json.Obj("uri" -> Json.Str(uri))), Some(uri))
+      }
+      .unit
+
+  /** Notifies only this owner's subscribed sessions. This routes a private update; it does not partition resource
+    * storage or reauthorize an existing subscription.
+    *
+    * {{{
+    * mcp.resourceUpdated(SessionOwner("alice"), "notes://inbox")
+    * }}}
+    */
+  def resourceUpdated(owner: SessionOwner, uri: String): UIO[Unit] =
+    hub.publish(
+      Message.Notification(Notifications.ResourceUpdated, Json.Obj("uri" -> Json.Str(uri))),
+      Some(uri),
+      Some(owner),
+    )
+
+  /** Resolves a stable owner from the verified principal for each HTTP request and once per stdio connection. Missing
+    * authentication must fail. HTTP sessions bind the initializing owner; later requests must resolve to the same owner
+    * before reading or mutating session state. Stdio uses the service environment supplied for that connection.
+    *
+    * {{{
+    * mcp.withSessionOwner(_ => ZIO.serviceWithZIO[VerifiedPrincipal](_.sessionOwner))
+    * }}}
+    */
+  def withSessionOwner[R1](resolve: Headers => ZIO[R1, ResourceAccessError, SessionOwner]): Mcp[R & R1] =
+    new Mcp(server, offer.copy(owner = Some(resolve)), catalogOps, instructions, path, registry)
 
   /** Tells every open session that `tools/list` changed. */
   def toolsChanged: UIO[Unit] =
@@ -120,6 +149,7 @@ final class Mcp[-R] private (
         offer.extensions,
         offer.streams,
         offer.events,
+        offer.owner,
       ),
       catalogOps,
       instructions,
@@ -270,7 +300,8 @@ final class Mcp[-R] private (
         case Left(error)  => Left(NonEmptyChunk(error))
         case Right(event) =>
           val gateway = EventGateway.live[R & Events.Env](registry.read)
-          val next    = Offer[R & Events.Env](offer.tools, offer.resources, offer.extensions, offer.streams, gateway)
+          val next    =
+            Offer[R & Events.Env](offer.tools, offer.resources, offer.extensions, offer.streams, gateway, offer.owner)
           Right(new Mcp(server, next, catalogOps, instructions, path, registry.copy(decls = registry.decls :+ event)))
 
   private def copy(instructions: Option[String] = instructions, path: String = path): Mcp[R] =
@@ -505,7 +536,7 @@ object Mcp:
       val reg     = mcp.registered
       val base    = mcp.offered
       val gateway = EventGateway.live[R & R1](read)
-      val offered = Offer[R & R1](base.tools, base.resources, base.extensions, base.streams, gateway)
+      val offered = Offer[R & R1](base.tools, base.resources, base.extensions, base.streams, gateway, base.owner)
       mcp.rebuild(
         offered,
         EventRegistry[R & R1](reg.decls, reg.policy, reg.verification, read, reg.allow),

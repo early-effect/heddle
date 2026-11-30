@@ -322,7 +322,7 @@ object McpSpec extends ZIOSpecDefault:
         for
           store <- Ref.make(Map.empty[Int, Item])
           plain <- mcpOf(store)
-          mcp   <- built(plain.withResources(ServedResource.text(Resource("notes://board", "board"), "[]")))
+          mcp   <- built(plain.withResources(ServedResource.text(Resource("notes://board", "board"), "[]").public))
           init  <- postLegacy(
             mcp,
             "initialize",
@@ -351,13 +351,12 @@ object McpSpec extends ZIOSpecDefault:
               .withHeader(Legacy.SessionHeader, id)
               .withHeader("Accept", "text/event-stream")
           )
-          heard <- SseCodec.stream(stream.body.toStream).take(2).runCollect.fork
-          _     <- ZIO.iterate((0, 0))((n, i) => n < 1 && i < 40) { case (_, i) =>
-            mcp.listeners(id).zipLeft(ZIO.sleep(5.millis)).map(n => (n, i + 1))
-          }
-          _      <- mcp.resourceUpdated("notes://board")
-          _      <- mcp.toolsChanged
-          events <- heard.join
+          attached <- Promise.make[Nothing, Unit]
+          heard    <- SseCodec.stream(stream.body.toStream.tap(_ => attached.succeed(()))).take(2).runCollect.fork
+          _        <- attached.await
+          _        <- mcp.resourceUpdated("notes://board")
+          _        <- mcp.toolsChanged
+          events   <- heard.join
           text = events.map(_.data).mkString("\n")
         yield assertTrue(
           denied.status == Status.BadRequest,
@@ -368,7 +367,7 @@ object McpSpec extends ZIOSpecDefault:
           text.contains("notes://board"),
           text.contains("notifications/tools/list_changed"),
         )
-      } @@ TestAspect.withLiveClock,
+      },
       test("stdio discover list and call round-trip"):
         val lines =
           List(
@@ -578,7 +577,7 @@ object McpSpec extends ZIOSpecDefault:
       test("resources are listed, read, and advertised; an unknown uri is -32002"):
         val page = Resource("ui://shop/board", "board", mimeType = Some("text/html;profile=mcp-app"))
         for
-          mcp    <- built(shop.flatMap(_.withResources(ServedResource.text(page, "<p>hi</p>"))))
+          mcp    <- built(shop.flatMap(_.withResources(ServedResource.text(page, "<p>hi</p>").public)))
           disc   <- mcp.handle(req("server/discover", obj()))
           listed <- mcp.handle(req("resources/list", obj()))
           read   <- mcp.handle(req("resources/read", obj("uri" -> Json.Str("ui://shop/board"))))
@@ -596,12 +595,16 @@ object McpSpec extends ZIOSpecDefault:
             miss.exists(_.toJson.contains("-32002")),
           )
       ,
-      test("a resource that cannot be read now is an internal error, not a crash"):
-        val flaky = ServedResource(Resource("ui://shop/flaky", "flaky"), ZIO.fail(ResourceUnavailable("disk")))
+      test("an unavailable resource returns a sanitized internal error without reader diagnostics"):
+        val flaky = ServedResource(Resource("ui://shop/flaky", "flaky"), ZIO.fail(ResourceUnavailable("disk"))).public
         for
           mcp <- built(shop.flatMap(_.withResources(flaky)))
           out <- mcp.handle(req("resources/read", obj("uri" -> Json.Str("ui://shop/flaky"))))
-        yield assertTrue(out.exists(_.toJson.contains("-32603")), out.exists(_.toJson.contains("disk")))
+        yield assertTrue(
+          out.exists(_.toJson.contains("-32603")),
+          out.exists(_.toJson.contains("Resource unavailable")),
+          out.forall(!_.toJson.contains("disk")),
+        )
       ,
       test("two resources with one uri are a build error"):
         val a = ServedResource.text(Resource("ui://shop/a", "a"), "1")
