@@ -4,7 +4,8 @@ import heddle.*
 import heddle.docs.fixture.*
 import heddle.mcp.apps.*
 import heddle.mcp.client.McpClient
-import heddle.mcp.protocol.{Implementation, ResourceContents}
+import heddle.mcp.apps.host.*
+import heddle.mcp.protocol.{Implementation, ResourceContents, ToolName}
 import specular.*
 import specular.ziotest.DocSpecSuite
 import zio.*
@@ -245,6 +246,68 @@ changes through `bridge.context`. When the host tears the view down, the bridge 
           called == Run.Called(()),
           early == Run.Unreadable("a tool result arrived before its input"),
         )
+      },
+    ),
+    section("The consent gate")(
+      md"""
+A view's `tools/call` stops at [[heddle.mcp.apps.host.ConsentGate]] before it reaches the server.
+The iframe is not the answerer. [[heddle.mcp.apps.host.ConsentOutcome.AllowOnce]] covers that
+call. [[heddle.mcp.apps.host.ConsentOutcome.AllowForSession]] lasts while the remembering layer
+is open. [[heddle.mcp.apps.host.ConsentOutcome.AllowUntilRevoked]] lasts until
+[[heddle.mcp.apps.host.ConsentGate.revoke]]. The key is the server, the view, and the tool.
+Arguments are not stored, so a later call of the same tool is the same grant. A grant the store
+already holds is not asked again, and a later answer does not replace it.
+
+[[heddle.mcp.apps.host.GrantStore]] `.memory` is the default, bounded to 256 live grants. Pass
+[[heddle.mcp.apps.host.GrantStore]] `.file` when a restart must keep allow-until-revoked grants. The
+file is a JSON array of `{server, view, tool, lifetime}`. `session` rows are dropped on load,
+because the scope that remembered them is gone. Over capacity, the newest until-revoked rows are
+kept. The file store is JVM-only. JS fails that layer with
+[[heddle.mcp.apps.host.GrantStoreError.Unavailable]]. A full store does not stick a new grant:
+that call is still allowed, and the next one asks again.
+
+[[heddle.mcp.apps.host.ConsentMemory]] is the shared table. One dialog per frame still shares one
+memory, and [[heddle.mcp.apps.host.RemoteFrame]] builds its gate from that service. Give it
+`ConsentMemory.layer(GrantStore.file(path))` to persist allow-until-revoked grants.
+""",
+      exampleZIO {
+        val request = ConsentRequest(ServerName("counter"), UiUri("ui://counter/view"), ToolName("inc"), Json.Obj())
+        for
+          asks <- Ref.make(0)
+          ask = (_: ConsentRequest) => asks.update(_ + 1).as(ConsentOutcome.AllowUntilRevoked)
+          result <- (
+            for
+              gate   <- ZIO.service[ConsentGate]
+              first  <- gate.decide(request)
+              second <- gate.decide(request.copy(arguments = Json.Obj("n" -> Json.Num(2))))
+              _      <- gate.revoke(request.server, request.view, request.tool)
+              third  <- gate.decide(request)
+              n      <- asks.get
+            yield (first, second, third, n)
+          ).provide(ConsentGate.remembering(ask))
+        yield result
+      }.assert { (first, second, third, n) =>
+        assertTrue(
+          first == ConsentOutcome.AllowUntilRevoked,
+          second == ConsentOutcome.AllowUntilRevoked,
+          third == ConsentOutcome.AllowUntilRevoked,
+          n == 2,
+        )
+      },
+      exampleValue {
+        val raw =
+          """[{"server":"counter","view":"ui://counter/view","tool":"inc","lifetime":"untilRevoked"}]"""
+        val decoded = GrantSnapshot.decode(raw)
+        val round   = decoded.flatMap(rows => GrantSnapshot.decode(GrantSnapshot.encode(rows)))
+        (
+          round == decoded,
+          decoded.exists(_.exists(_.lifetime == GrantLifetime.UntilRevoked)),
+          GrantSnapshot
+            .decode(raw.replace("untilRevoked", "session"))
+            .exists(_.forall(_.lifetime == GrantLifetime.Session)),
+        )
+      }.assert { (round, durable, session) =>
+        assertTrue(round, durable, session)
       },
     ),
   )

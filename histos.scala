@@ -176,7 +176,7 @@ object build extends HistosBuild:
     // Exact roots keep the JVM producer out of JS Main without duplicating the shared illustrations.
     val docs = tested(module("docs", Jvm, Js)(scala3))
       .in(path"docs/platform")
-      .dependsOn(Jvm)(heddle, brotli, oauth, mcp, mcpApps, opentelemetry)
+      .dependsOn(Jvm)(heddle, brotli, oauth, mcp, mcpApps, mcpAppsHost, opentelemetry)
       .roots(
         ScopedRoot(RepoPath("docs/src/main/scala"), SourceSet.Main, PlatformSelection.only(Jvm), RootKind.Sources),
         ScopedRoot(RepoPath("docs/src/test/scala"), SourceSet.Test, PlatformSelection.only(Jvm), RootKind.Sources),
