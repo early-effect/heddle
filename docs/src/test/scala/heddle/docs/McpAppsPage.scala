@@ -2,6 +2,7 @@ package heddle.docs
 
 import heddle.*
 import heddle.docs.fixture.*
+import heddle.mcp.{LiveCard, Mcp}
 import heddle.mcp.apps.*
 import heddle.mcp.client.McpClient
 import heddle.mcp.apps.host.*
@@ -12,6 +13,8 @@ import zio.*
 import zio.json.*
 import zio.json.ast.Json
 import zio.test.*
+
+final case class StepNote(path: String) derives Schema, JsonCodec
 
 object McpAppsPage extends DocSpecSuite:
   private val bill = Shed(UiUri("ui://box-office/bill"), "Tonight's bill", Grant.launch(BoxOffice.listShows))(
@@ -254,17 +257,30 @@ A view's `tools/call` stops at [[heddle.mcp.apps.host.ConsentGate]] before it re
 The iframe is not the answerer. [[heddle.mcp.apps.host.ConsentOutcome.AllowOnce]] covers that
 call. [[heddle.mcp.apps.host.ConsentOutcome.AllowForSession]] lasts while the remembering layer
 is open. [[heddle.mcp.apps.host.ConsentOutcome.AllowUntilRevoked]] lasts until
-[[heddle.mcp.apps.host.ConsentGate.revoke]]. The key is the server, the view, and the tool.
-Arguments are not stored, so a later call of the same tool is the same grant. A grant the store
-already holds is not asked again, and a later answer does not replace it.
+[[heddle.mcp.apps.host.ConsentGate.revoke]]. The key is the server, the view, the tool, and an
+argument pattern. Allow-for-session and allow-until-revoked both store the pattern. A later call
+is allowed only when its canonical arguments satisfy it. Approving with no pattern stores the
+exact canonical arguments of that call. It never means any arguments.
 
-[[heddle.mcp.apps.host.GrantStore]] `.memory` is the default, bounded to 256 live grants. Pass
-[[heddle.mcp.apps.host.GrantStore]] `.file` when a restart must keep allow-until-revoked grants. The
-file is a JSON array of `{server, view, tool, lifetime}`. `session` rows are dropped on load,
+The pattern is [[heddle.mcp.apps.host.GrantPattern.Exact]] or a conjunction of
+[[heddle.mcp.apps.host.ArgMatcher]]s: `Eq`, `PathPrefix`, and `OneOf`. A path prefix is compared
+as segments, so `/repo` does not cover `/repository`, and `..` is rejected rather than resolved.
+There is no regular expression. Canonical form sorts object keys, keeps the first of a duplicated
+key, and treats `1` and `1.0` as the same number. The reference host's consent dialog asks for the
+pattern. Its select indexes the canonical fields.
+
+[[heddle.mcp.apps.host.GrantStore]] `.memory` is the default, bounded to 256 live grants. Two
+patterns for one server, view, and tool are two grants. Pass [[heddle.mcp.apps.host.GrantStore]]
+`.file` when a restart must keep allow-until-revoked grants. The file is
+`{"version":1,"grants":[...]}` and each grant carries its pattern. A missing version, and the old
+JSON array, is [[heddle.mcp.apps.host.GrantStoreError.Legacy]]: those rows named no arguments, and
+loading them would allow any call. Any other version is
+[[heddle.mcp.apps.host.GrantStoreError.UnsupportedVersion]]. `session` rows are dropped on load,
 because the scope that remembered them is gone. Over capacity, the newest until-revoked rows are
 kept. The file store is JVM-only. JS fails that layer with
 [[heddle.mcp.apps.host.GrantStoreError.Unavailable]]. A full store does not stick a new grant:
-that call is still allowed, and the next one asks again.
+that call is still allowed, and the next one asks again. [[heddle.mcp.apps.host.ConsentGate.revoke]]
+forgets every pattern for that server, view, and tool.
 
 [[heddle.mcp.apps.host.ConsentMemory]] is the shared table. One dialog per frame still shares one
 memory, and [[heddle.mcp.apps.host.RemoteFrame]] builds its gate from that service. Give it
@@ -272,6 +288,7 @@ memory, and [[heddle.mcp.apps.host.RemoteFrame]] builds its gate from that servi
 """,
       exampleZIO {
         val request = ConsentRequest(ServerName("counter"), UiUri("ui://counter/view"), ToolName("inc"), Json.Obj())
+        val other   = request.copy(arguments = Json.Obj("n" -> Json.Num(2)))
         for
           asks <- Ref.make(0)
           ask = (_: ConsentRequest) => asks.update(_ + 1).as(ConsentOutcome.AllowUntilRevoked)
@@ -279,35 +296,108 @@ memory, and [[heddle.mcp.apps.host.RemoteFrame]] builds its gate from that servi
             for
               gate   <- ZIO.service[ConsentGate]
               first  <- gate.decide(request)
-              second <- gate.decide(request.copy(arguments = Json.Obj("n" -> Json.Num(2))))
+              second <- gate.decide(request)
+              third  <- gate.decide(other)
               _      <- gate.revoke(request.server, request.view, request.tool)
-              third  <- gate.decide(request)
+              fourth <- gate.decide(request)
               n      <- asks.get
-            yield (first, second, third, n)
+            yield (first, second, third, fourth, n)
           ).provide(ConsentGate.remembering(ask))
         yield result
-      }.assert { (first, second, third, n) =>
+      }.assert { (first, second, third, fourth, n) =>
         assertTrue(
           first == ConsentOutcome.AllowUntilRevoked,
           second == ConsentOutcome.AllowUntilRevoked,
           third == ConsentOutcome.AllowUntilRevoked,
-          n == 2,
+          fourth == ConsentOutcome.AllowUntilRevoked,
+          n == 3,
         )
       },
       exampleValue {
         val raw =
-          """[{"server":"counter","view":"ui://counter/view","tool":"inc","lifetime":"untilRevoked"}]"""
+          """{"version":1,"grants":[{"server":"counter","view":"ui://counter/view","tool":"inc","lifetime":"untilRevoked","pattern":{"type":"exact","arguments":{}}}]}"""
+        val legacy  = """[{"server":"counter","view":"ui://counter/view","tool":"inc","lifetime":"untilRevoked"}]"""
         val decoded = GrantSnapshot.decode(raw)
         val round   = decoded.flatMap(rows => GrantSnapshot.decode(GrantSnapshot.encode(rows)))
         (
           round == decoded,
           decoded.exists(_.exists(_.lifetime == GrantLifetime.UntilRevoked)),
+          GrantSnapshot.decode(legacy) == Left(GrantStoreError.Legacy),
+          GrantSnapshot.decode("""{"version":2,"grants":[]}""") == Left(GrantStoreError.UnsupportedVersion(2)),
           GrantSnapshot
             .decode(raw.replace("untilRevoked", "session"))
             .exists(_.forall(_.lifetime == GrantLifetime.Session)),
         )
-      }.assert { (round, durable, session) =>
-        assertTrue(round, durable, session)
+      }.assert { (round, durable, legacy, version, session) =>
+        assertTrue(round, durable, legacy, version, session)
+      },
+    ),
+    section("Step-up")(
+      md"""
+A mutating tool can declare [[heddle.mcp.approval.Approval.StepUp]]. Every call then needs a fresh
+WebAuthn assertion. A stored grant does not replace the signature, and the ceremony does not write
+an allow-until-revoked grant. Read-only tools are unchanged, and declaring step-up on one is a build
+error. The watch page stays on the consent gate.
+
+The server mints a challenge bound to the server name, the tool name, and the SHA-256 of the
+canonical arguments, with a one-minute expiry. The challenge is single-use. A call with no
+assertion returns `approval_required` in the tool result (`isError`, not a JSON-RPC error), along
+with `challenge`, `expiresAt`, and `argsHash`. The next call sends `_meta."rocks.earlyeffect/stepUp"`
+as `{challenge, assertion}`. A mismatch leaves the challenge open. A malformed value does not mint
+a replacement. Replay, expiry, and an unknown challenge are their own result codes.
+
+Verification is a [[heddle.mcp.approval.WebAuthnVerifier]] service. This build has no WebAuthn
+library on the classpath, so [[heddle.mcp.approval.WebAuthnVerifier.notConfigured]] refuses every
+assertion after the challenge is spent. The reference host does not collect an assertion. An
+external client completes the ceremony on `tools/call`.
+""",
+      exampleZIO {
+        import heddle.mcp.approval.*
+        import heddle.mcp.protocol.{CallToolResult, ClientRequest, Message, RequestId}
+        val built = Mcp
+          .from(Api("notes", "1"))
+          .flatMap(_.tool[StepNote]("write", "Write a note").stepUp(note => ZIO.succeed(note.path)))
+        val msg = Message
+          .stateless(RequestId.Num(1), ClientRequest.CallTool(ToolName("write"), Json.Obj("path" -> Json.Str("/repo"))))
+          .json
+        ZIO.fromEither(built).flatMap { mcp =>
+          mcp.handle(msg).flatMap {
+            case Some(body: Json.Obj) =>
+              body.get("result") match
+                case Some(obj: Json.Obj) => ZIO.fromEither(obj.toJson.fromJson[CallToolResult])
+                case _                    => ZIO.fail("no result")
+            case _ => ZIO.fail("no answer")
+          }
+        }.provide(ChallengeStore.memory, WebAuthnVerifier.notConfigured)
+      }.assert { result =>
+        import heddle.mcp.approval.StepUp
+        val error = result.structuredContent.flatMap(_.get("error")).collect { case Json.Str(value) => value }
+        assertTrue(result.failed, error.contains(StepUp.ApprovalRequired))
+      },
+    ),
+    section("A live card")(
+      md"""
+A view that should move while it is open is a resource plus a stream. [[heddle.mcp.LiveCard]] writes
+each element into the resource and calls [[heddle.mcp.Mcp.resourceUpdated]]. The view reads the body
+with `resources/read`. Nothing polls, and session facts are not sent as `host-context-changed`.
+
+The host forwards `notifications/resources/updated` only when `serverResources.subscribe` is set.
+That flag is experimental. The spec field is added later. `follow` runs in the caller's scope. Fork
+an unending stream in the server scope so it is interrupted with the server.
+""",
+      exampleZIO {
+        import heddle.mcp.protocol.{ClientRequest, Message, RequestId, Resource}
+        import zio.stream.ZStream
+        val page = Resource("ui://board/bill", "bill", mimeType = Some("text/html"))
+        for
+          body <- Ref.make("loading")
+          mcp  <- ZIO.fromEither(Mcp.from(Api("notes", "1")).flatMap(_.withResources(LiveCard.text(page, body))))
+          _    <- LiveCard.follow(mcp, page.uri, body, ZStream(1, 2))(n => s"<p>$n</p>")
+          text <- body.get
+          raw  <- mcp.handle(Message.stateless(RequestId.Num(1), ClientRequest.ReadResource(page.uri)).json)
+        yield (text, raw.fold("")(_.toJson))
+      }.assert { (text, raw) =>
+        assertTrue(text == "<p>2</p>", raw.contains("<p>2</p>"), !raw.contains("host-context-changed"))
       },
     ),
   )
