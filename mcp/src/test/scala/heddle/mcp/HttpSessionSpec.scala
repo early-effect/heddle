@@ -133,8 +133,8 @@ object HttpSessionSpec extends ZIOSpecDefault:
         passStarted <- Promise.make[Nothing, Unit]
         passStopped <- Promise.make[Nothing, Unit]
         server      <- pair(
-          _ => holdStarted.succeed(()) *> holdGate.await.onInterrupt(holdStopped.succeed(())).as("from-hold"),
-          _ => passStarted.succeed(()) *> passGate.await.onInterrupt(passStopped.succeed(())).as("from-pass"),
+          _ => (holdStarted.succeed(()) *> holdGate.await).onInterrupt(holdStopped.succeed(())).as("from-hold"),
+          _ => (passStarted.succeed(()) *> passGate.await).onInterrupt(passStopped.succeed(())).as("from-pass"),
         )
         streaming  <- server.routes(call(ToolName("hold"), 4, None, sse = true))
         events     <- SseCodec.stream(streaming.body.toStream).runCollect.fork
@@ -169,7 +169,7 @@ object HttpSessionSpec extends ZIOSpecDefault:
         stopped <- Promise.make[Nothing, Unit]
         gate    <- Promise.make[Nothing, Unit]
         server  <- mcp { _ =>
-          started.succeed(()) *> gate.await.onInterrupt(stopped.succeed(())).as("from-hold")
+          (started.succeed(()) *> gate.await).onInterrupt(stopped.succeed(())).as("from-hold")
         }
         _ <- ZIO.scoped {
           for
@@ -216,8 +216,8 @@ object HttpSessionSpec extends ZIOSpecDefault:
         looseStopped   <- Promise.make[Nothing, Unit]
         looseGate      <- Promise.make[Nothing, Unit]
         server         <- pair(
-          _ => sessionStarted.succeed(()) *> sessionGate.await.onInterrupt(sessionStopped.succeed(())).as("session"),
-          _ => looseStarted.succeed(()) *> looseGate.await.onInterrupt(looseStopped.succeed(())).as("loose"),
+          _ => (sessionStarted.succeed(()) *> sessionGate.await).onInterrupt(sessionStopped.succeed(())).as("session"),
+          _ => (looseStarted.succeed(()) *> looseGate.await).onInterrupt(looseStopped.succeed(())).as("loose"),
         )
         init <- server.routes(initialize)
         out  <- init.header(Http.SessionHeader) match
