@@ -113,9 +113,10 @@ object Dialog:
       .map(_.flatten.getOrElse(ConsentOutcome.Cancelled))
 
   private val answers = List(
-    "consent-allow-once"    -> ConsentOutcome.AllowOnce,
-    "consent-allow-session" -> ConsentOutcome.AllowForSession,
-    "consent-reject"        -> ConsentOutcome.Rejected,
+    "consent-allow-once"          -> ConsentOutcome.AllowOnce,
+    "consent-allow-session"       -> ConsentOutcome.AllowForSession,
+    "consent-allow-until-revoked" -> ConsentOutcome.AllowUntilRevoked,
+    "consent-reject"              -> ConsentOutcome.Rejected,
   )
 
   private def render(request: ConsentRequest, body: dom.HTMLElement): dom.HTMLDivElement =
