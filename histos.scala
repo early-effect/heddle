@@ -252,7 +252,7 @@ object build extends HistosBuild:
       .verify(
         VerifyTask(
           JobName("browser-check"),
-          VerifyRun.Plugin(PluginTaskId(TaskSpec.pluginId, TaskName("browser-check"))),
+          VerifyRun.PluginBeforeTests(PluginTaskId(TaskSpec.pluginId, TaskName("browser-check"))),
         )
       )
       .resolvers(

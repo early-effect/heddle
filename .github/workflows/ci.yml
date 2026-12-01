@@ -10,7 +10,6 @@ permissions:
   contents: read
 jobs:
   format:
-    if: "github.event_name == 'pull_request' || github.event_name == 'workflow_dispatch' || github.event_name == 'push'"
     runs-on: ubuntu-26.04
     permissions:
       contents: read
@@ -33,6 +32,7 @@ jobs:
           chmod +x "$dir/scala-cli"
           "$dir/scala-cli" fmt --check .
   affected:
+    needs: [format]
     runs-on: ubuntu-26.04
     permissions:
       actions: read
@@ -48,7 +48,7 @@ jobs:
         with:
           distribution: temurin
           java-version: "25"
-      - uses: early-effect/histos/.github/actions/setup@892dbb89f4ee675033c2f92b05f15b9864723651 # 892dbb89f4ee675033c2f92b05f15b9864723651
+      - uses: early-effect/histos/.github/actions/setup@58de213922909d487da637b103b62354c0484ccc # 58de213922909d487da637b103b62354c0484ccc
       - run: ./histos doctor --preflight affected
       - id: affected
         env:
@@ -68,7 +68,7 @@ jobs:
           echo "modules=$modules" >> "$GITHUB_OUTPUT"
   compile:
     needs: [affected, format]
-    if: "(github.event_name == 'pull_request' || github.event_name == 'workflow_dispatch' || github.event_name == 'push') && (!cancelled() && !contains(needs.*.result, 'failure'))"
+    if: "github.event_name == 'pull_request' || github.event_name == 'workflow_dispatch' || github.event_name == 'push'"
     runs-on: ubuntu-26.04
     permissions:
       actions: write
@@ -79,7 +79,7 @@ jobs:
         with:
           distribution: temurin
           java-version: "25"
-      - uses: early-effect/histos/.github/actions/setup@892dbb89f4ee675033c2f92b05f15b9864723651 # 892dbb89f4ee675033c2f92b05f15b9864723651
+      - uses: early-effect/histos/.github/actions/setup@58de213922909d487da637b103b62354c0484ccc # 58de213922909d487da637b103b62354c0484ccc
       - run: ./histos doctor --preflight compile
       - uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1 # v7.1.0
         with:
@@ -138,8 +138,8 @@ jobs:
           path: "~/.cache/histos"
           key: "histos-store-${{ case(github.event_name == 'pull_request', format('pr-{0}', github.event.pull_request.number), 'main') }}-${{ runner.os }}-${{ runner.arch }}"
   test:
-    needs: [affected, format, compile]
-    if: "(github.event_name == 'pull_request' || github.event_name == 'workflow_dispatch' || github.event_name == 'push') && (!cancelled() && !contains(needs.*.result, 'failure'))"
+    needs: [affected, format, compile, versions, workflow, supply-chain, browser-check]
+    if: "github.event_name == 'pull_request' || github.event_name == 'workflow_dispatch' || github.event_name == 'push'"
     runs-on: ubuntu-26.04
     permissions:
       contents: read
@@ -149,7 +149,7 @@ jobs:
         with:
           distribution: temurin
           java-version: "25"
-      - uses: early-effect/histos/.github/actions/setup@892dbb89f4ee675033c2f92b05f15b9864723651 # 892dbb89f4ee675033c2f92b05f15b9864723651
+      - uses: early-effect/histos/.github/actions/setup@58de213922909d487da637b103b62354c0484ccc # 58de213922909d487da637b103b62354c0484ccc
       - run: ./histos doctor --preflight test
       - uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1 # v7.1.0
         with:
@@ -223,7 +223,7 @@ jobs:
         with:
           distribution: temurin
           java-version: "25"
-      - uses: early-effect/histos/.github/actions/setup@892dbb89f4ee675033c2f92b05f15b9864723651 # 892dbb89f4ee675033c2f92b05f15b9864723651
+      - uses: early-effect/histos/.github/actions/setup@58de213922909d487da637b103b62354c0484ccc # 58de213922909d487da637b103b62354c0484ccc
       - run: ./histos doctor --preflight versions
       - run: "./histos run versions"
   compatibility:
@@ -238,7 +238,7 @@ jobs:
         with:
           distribution: temurin
           java-version: "25"
-      - uses: early-effect/histos/.github/actions/setup@892dbb89f4ee675033c2f92b05f15b9864723651 # 892dbb89f4ee675033c2f92b05f15b9864723651
+      - uses: early-effect/histos/.github/actions/setup@58de213922909d487da637b103b62354c0484ccc # 58de213922909d487da637b103b62354c0484ccc
       - uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
         with:
           path: "~/.cache/coursier/v1"
@@ -274,7 +274,7 @@ jobs:
         with:
           distribution: temurin
           java-version: "25"
-      - uses: early-effect/histos/.github/actions/setup@892dbb89f4ee675033c2f92b05f15b9864723651 # 892dbb89f4ee675033c2f92b05f15b9864723651
+      - uses: early-effect/histos/.github/actions/setup@58de213922909d487da637b103b62354c0484ccc # 58de213922909d487da637b103b62354c0484ccc
       - run: ./histos doctor --preflight scaladoc
       - uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1 # v7.1.0
         with:
@@ -318,7 +318,7 @@ jobs:
       - run: "./histos run doc"
   js:
     if: "github.event_name == 'pull_request' || github.event_name == 'workflow_dispatch' || github.event_name == 'push'"
-    needs: [affected]
+    needs: [affected, format, compile, versions, workflow, supply-chain, browser-check]
     runs-on: ubuntu-26.04
     permissions:
       actions: read
@@ -329,7 +329,7 @@ jobs:
         with:
           distribution: temurin
           java-version: "25"
-      - uses: early-effect/histos/.github/actions/setup@892dbb89f4ee675033c2f92b05f15b9864723651 # 892dbb89f4ee675033c2f92b05f15b9864723651
+      - uses: early-effect/histos/.github/actions/setup@58de213922909d487da637b103b62354c0484ccc # 58de213922909d487da637b103b62354c0484ccc
       - uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1 # v7.1.0
         with:
           node-version: "25"
@@ -357,7 +357,7 @@ jobs:
       - run: "./histos test --platform js"
   native:
     if: "github.event_name == 'pull_request' || github.event_name == 'workflow_dispatch' || github.event_name == 'push'"
-    needs: [affected]
+    needs: [affected, format, compile, versions, workflow, supply-chain, browser-check]
     runs-on: ubuntu-26.04
     permissions:
       actions: read
@@ -368,7 +368,7 @@ jobs:
         with:
           distribution: temurin
           java-version: "25"
-      - uses: early-effect/histos/.github/actions/setup@892dbb89f4ee675033c2f92b05f15b9864723651 # 892dbb89f4ee675033c2f92b05f15b9864723651
+      - uses: early-effect/histos/.github/actions/setup@58de213922909d487da637b103b62354c0484ccc # 58de213922909d487da637b103b62354c0484ccc
       - uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1 # v7.1.0
         with:
           node-version: "25"
@@ -423,7 +423,7 @@ jobs:
       - run: "./histos test --platform native"
   browsers:
     if: "github.event_name == 'pull_request' || github.event_name == 'workflow_dispatch' || github.event_name == 'push'"
-    needs: [affected]
+    needs: [affected, format, compile, versions, workflow, supply-chain, browser-check]
     runs-on: ubuntu-26.04
     permissions:
       actions: read
@@ -434,7 +434,7 @@ jobs:
         with:
           distribution: temurin
           java-version: "25"
-      - uses: early-effect/histos/.github/actions/setup@892dbb89f4ee675033c2f92b05f15b9864723651 # 892dbb89f4ee675033c2f92b05f15b9864723651
+      - uses: early-effect/histos/.github/actions/setup@58de213922909d487da637b103b62354c0484ccc # 58de213922909d487da637b103b62354c0484ccc
       - uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1 # v7.1.0
         with:
           node-version: "25"
@@ -473,7 +473,7 @@ jobs:
         with:
           distribution: temurin
           java-version: "25"
-      - uses: early-effect/histos/.github/actions/setup@892dbb89f4ee675033c2f92b05f15b9864723651 # 892dbb89f4ee675033c2f92b05f15b9864723651
+      - uses: early-effect/histos/.github/actions/setup@58de213922909d487da637b103b62354c0484ccc # 58de213922909d487da637b103b62354c0484ccc
       - uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
         with:
           path: "~/.cache/coursier/v1"
@@ -492,7 +492,7 @@ jobs:
         with:
           distribution: temurin
           java-version: "25"
-      - uses: early-effect/histos/.github/actions/setup@892dbb89f4ee675033c2f92b05f15b9864723651 # 892dbb89f4ee675033c2f92b05f15b9864723651
+      - uses: early-effect/histos/.github/actions/setup@58de213922909d487da637b103b62354c0484ccc # 58de213922909d487da637b103b62354c0484ccc
       - run: ./histos doctor --preflight docs
       - uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
         id: store
@@ -535,7 +535,7 @@ jobs:
         with:
           distribution: temurin
           java-version: "25"
-      - uses: early-effect/histos/.github/actions/setup@892dbb89f4ee675033c2f92b05f15b9864723651 # 892dbb89f4ee675033c2f92b05f15b9864723651
+      - uses: early-effect/histos/.github/actions/setup@58de213922909d487da637b103b62354c0484ccc # 58de213922909d487da637b103b62354c0484ccc
       - run: ./histos doctor --preflight cache-seed
       - uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1 # v7.1.0
         with:
@@ -626,7 +626,7 @@ jobs:
         with:
           distribution: temurin
           java-version: "25"
-      - uses: early-effect/histos/.github/actions/setup@892dbb89f4ee675033c2f92b05f15b9864723651 # 892dbb89f4ee675033c2f92b05f15b9864723651
+      - uses: early-effect/histos/.github/actions/setup@58de213922909d487da637b103b62354c0484ccc # 58de213922909d487da637b103b62354c0484ccc
       - run: ./histos doctor --preflight workflow
       - run: ./histos doctor
         env:
@@ -648,7 +648,7 @@ jobs:
         with:
           distribution: temurin
           java-version: "25"
-      - uses: early-effect/histos/.github/actions/setup@892dbb89f4ee675033c2f92b05f15b9864723651 # 892dbb89f4ee675033c2f92b05f15b9864723651
+      - uses: early-effect/histos/.github/actions/setup@58de213922909d487da637b103b62354c0484ccc # 58de213922909d487da637b103b62354c0484ccc
       - uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
         with:
           path: ~/.cache/histos/advisories
@@ -676,7 +676,7 @@ jobs:
         with:
           distribution: temurin
           java-version: "25"
-      - uses: early-effect/histos/.github/actions/setup@892dbb89f4ee675033c2f92b05f15b9864723651 # 892dbb89f4ee675033c2f92b05f15b9864723651
+      - uses: early-effect/histos/.github/actions/setup@58de213922909d487da637b103b62354c0484ccc # 58de213922909d487da637b103b62354c0484ccc
       - run: ./histos doctor --preflight dependency-snapshot
       - run: ./histos deps snapshot --submit
         env:
