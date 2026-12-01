@@ -14,7 +14,7 @@ jobs:
         with:
           distribution: temurin
           java-version: "25"
-      - uses: early-effect/histos/.github/actions/setup@58de213922909d487da637b103b62354c0484ccc # 58de213922909d487da637b103b62354c0484ccc
+      - uses: early-effect/histos/.github/actions/setup@e5b93821a715e0da3870597c8f4b460d1fc8a50c # e5b93821a715e0da3870597c8f4b460d1fc8a50c
       - run: ./histos doctor --preflight release-heddle
       - run: "./histos publish release heddle"
         env:
