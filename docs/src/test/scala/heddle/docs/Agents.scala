@@ -3,7 +3,7 @@ package heddle.docs
 import heddle.{Api, Body, Client, Endpoint, LinePipe, Observed, OpArgsError, Request, Schema, SseField}
 import heddle.docs.fixture.*
 import heddle.docs.ui.Hub
-import heddle.mcp.{Mcp, McpBuildError, ServedResource, Session}
+import heddle.mcp.{Mcp, McpBuildError, ResourceAccessError, ServedResource, Session, SessionOwner}
 import heddle.mcp.client.{McpCallFailure, McpClient, McpError}
 import heddle.mcp.events.{
   EventSnapshot,
@@ -121,9 +121,25 @@ error, and its JSON travels as `structuredContent` too, so a typed caller gets t
       md"""
 A resource is something a client lists and reads by URI: a document, a schema, the HTML of an
 MCP App view. `withResources` adds them. The server then advertises `resources`, including
-`subscribe`, and answers `resources/list` and `resources/read`. An unknown URI is `-32002`, and a resource that cannot be read
-right now is an internal error for that one request. `withExtension` advertises an extension, such as
-`ExtensionId.Ui` for MCP Apps, in both handshakes.
+`subscribe`, and answers `resources/list` and `resources/read`. Resource content is closed until its author explicitly
+grants access. A request-aware gate authorizes each read, subscribe, and unsubscribe with the caller's headers, session,
+and authenticated owner. It can also use the principal service supplied by `Routes.provided`. A denied request is
+`Forbidden` (`-32024`) and does no read or subscription acquisition. An unknown URI is `-32002`, and a resource that
+cannot be read right now is an internal error for that request. Diagnostic text stays off the wire. Resource names and
+metadata remain public in `resources/list`; content authorization does not hide them.
+
+Authenticated sessions retain the owner that initialized them. Subsequent GET, POST, and DELETE requests must present
+that owner, including cancellation notifications and requests carrying the current protocol version. Ownership rejection
+uses HTTP 403 before JSON-RPC dispatch. A missing identity fails when authenticated ownership is configured.
+Unauthenticated sessions use their session id as a capability.
+
+A subscription owns a scope. Explicit unsubscribe, session deletion, the last GET listener disconnecting, and stdio
+connection termination release its resources automatically. Two GET listeners share the session's subscriptions until
+the last listener leaves. A client may subscribe before opening its first GET stream. After disconnect, it must subscribe
+again on reconnect. Duplicate subscribe is idempotent and still checks authorization. Admission lasts until release;
+applications must arrange revocation when a previously granted permission changes.
+
+`withExtension` advertises an extension, such as `ExtensionId.Ui` for MCP Apps, in both handshakes.
 
 Adding never overwrites. A second tool with a taken name, a second resource with a taken URI, or
 a catalog tool that would shadow an operation named `invoke` is a `McpBuildError`.
@@ -132,7 +148,9 @@ a catalog tool that would shadow an operation named `invoke` is a `McpBuildError
         val board = Resource("ui://box-office/board", "board", mimeType = Some("text/html;profile=mcp-app"))
         BoxOffice.seed.flatMap { store =>
           ZIO
-            .fromEither(BoxOffice.mcpOf(store).flatMap(_.withResources(ServedResource.text(board, "<p>tonight</p>"))))
+            .fromEither(
+              BoxOffice.mcpOf(store).flatMap(_.withResources(ServedResource.text(board, "<p>tonight</p>").public))
+            )
             .map(
               _.withExtension(ExtensionId.Ui, Json.Obj("mimeTypes" -> Json.Arr(Json.Str("text/html;profile=mcp-app"))))
             )
@@ -149,6 +167,50 @@ a catalog tool that would shadow an operation named `invoke` is a `McpBuildError
           caps.contains("io.modelcontextprotocol/ui"),
           read.contains("<p>tonight</p>"),
         )
+      },
+    ),
+    section("Owned resources")(
+      md"""
+`withSessionOwner` resolves a stable owner in the current HTTP request environment. Stdio resolves it once per
+connection, with empty HTTP headers and the service environment supplied by the application. Use the identity your
+verifier has already checked, including its tenant or issuer namespace. Token rotation keeps the same owner.
+`SessionOwner.from` validates runtime values; a literal uses `SessionOwner("tenant:alice")`.
+
+`ServedResource.authorize` receives a `ResourceRequest` and `ResourceOperation.Read`, `Subscribe`, or `Unsubscribe`.
+The request includes headers, the optional session id, and its owner. A request-aware reader receives the same context.
+The example below takes its caller from a service, just as routes protected with `Routes.provided` do. `.public` explicitly
+grants all three operations for a shared resource such as an App shell.
+
+`onSubscribe` receives a scope for that session's resource lease. Put acquired listeners, handles, or scoped fibers there.
+Heddle closes that scope on unsubscribe or detected disconnect, independently of the admission gate. Periodic SSE comments
+probe an idle HTTP connection; cleanup runs when the transport observes its closure. A network failure can delay detection.
+
+Publish private changes with `mcp.resourceUpdated(owner, uri)`, or the owner-taking `LiveCard.follow` overload. The
+URI-only update method broadcasts only for resources explicitly declared `.public`.
+""",
+      exampleZIO {
+        final case class Caller(owner: SessionOwner)
+        val alice = SessionOwner("tenant:alice")
+        val bob   = SessionOwner("tenant:bob")
+        val page  = Resource("notes://private-board", "private board")
+        for
+          active <- Ref.make(0)
+          resource = ServedResource
+            .text(page, "Alice's board")
+            .authorize { (request, _) =>
+              ZIO.fail(ResourceAccessError.Forbidden("owner required")).unless(request.owner.contains(alice)).unit
+            }
+            .onSubscribe { _ =>
+              ZIO.acquireRelease(active.update(_ + 1))(_ => active.update(_ - 1)).unit
+            }
+          server <- ZIO.fromEither(Mcp.from(Api("notes", "1")).flatMap(_.withResources(resource)))
+          owned = server.withSessionOwner(_ => ZIO.serviceWith[Caller](_.owner))
+          read  = Message.stateless(RequestId.Num(1), ClientRequest.ReadResource(page.uri)).json
+          allowed <- owned.handle(read).provide(ZLayer.succeed(Caller(alice)))
+          denied  <- owned.handle(read).provide(ZLayer.succeed(Caller(bob)))
+        yield (allowed.fold("")(_.toJson), denied.fold("")(_.toJson))
+      }.assert { (allowed, denied) =>
+        assertTrue(allowed.contains("Alice's board"), denied.contains("-32024"), !denied.contains("Alice's board"))
       },
     ),
     section("Calling MCP servers")(
@@ -198,8 +260,9 @@ interrupted before that result. Another call on the same session keeps running. 
 `open` plus the timeout.
 
 `initialize` is answered before the next line is read, and it cannot be cancelled. Interrupting
-`stdio` interrupts in-flight tools. End of stdin does not: the server finishes what it has already
-read and writes those results.
+`stdio` interrupts in-flight tools. End of stdin releases resource leases and cancels open `subscriptions/listen`
+pulls, then drains accepted finite tool calls and writes their results. A terminal write failure ends the connection
+and interrupts its children.
 
 GET, with a session id and `Accept: text/event-stream`, is that session's resource stream. Tool
 notifications do not travel on it. A stateless server has one request-id space, so two clients

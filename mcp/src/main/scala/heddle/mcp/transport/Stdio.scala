@@ -8,7 +8,7 @@ import heddle.mcp.server.{Engine, SessionHub}
 import zio.json.*
 import zio.json.ast.Json
 import zio.stream.ZStream
-import zio.{Chunk, Exit, Fiber, Promise, Ref, Semaphore, UIO, ZIO}
+import zio.{Chunk, Exit, Fiber, Promise, Queue, Ref, Scope, Semaphore, UIO, ZIO}
 
 /** Newline-delimited JSON-RPC on one pipe. `initialize` is answered before the next line is read. Every other request
   * runs on its own fiber, so the next line can be read while a tool is still running, and that tool can publish a
@@ -16,86 +16,116 @@ import zio.{Chunk, Exit, Fiber, Promise, Ref, Semaphore, UIO, ZIO}
   * answered statelessly; `initialize` switches the pipe to a 2025-11-25 session.
   */
 object Stdio:
-  /** One pipe is one session. Subscribe and server notifications share it with replies. */
-  val SessionId = "stdio"
+  private enum Failure:
+    case Input(cause: Throwable)
+    case Output(cause: Throwable)
+    case Authentication(error: RpcError)
+    case SessionClosed
+
+    def throwable: Throwable = this match
+      case Input(cause)      => cause
+      case Output(cause)     => cause
+      case Authentication(_) => new java.io.IOException("stdio authentication failed")
+      case SessionClosed     => new java.io.IOException("stdio session closed")
+  end Failure
+
+  private enum RequestKind:
+    case Finite, Listen
+
+  private final case class Running(kind: RequestKind, fiber: Fiber[Failure, Unit])
+  private final case class Connection(
+      id: String,
+      writes: Semaphore,
+      running: Ref[Chunk[Running]],
+      terminal: Promise[Failure, Nothing],
+      queue: Queue[Message],
+  )
 
   def run[R](engine: Engine[R], hub: SessionHub, pipe: LinePipe): ZIO[R, Throwable, Unit] =
-    ZIO.scoped {
+    val connection = ZIO.scoped {
       for
-        writes  <- Semaphore.make(1)
-        running <- Ref.make(Chunk.empty[Fiber[Throwable, Unit]])
-        _       <- hub.open(SessionId)
-        _       <- serve(engine, hub, pipe, writes, running)
+        owner    <- engine.owner(Headers.empty).mapError(Failure.Authentication(_))
+        writes   <- Semaphore.make(1)
+        running  <- Ref.make(Chunk.empty[Running])
+        terminal <- Promise.make[Failure, Nothing]
+        raw      <- heddle.internal.Ids.uuid
+        sessionId = raw.toString
+        _     <- ZIO.acquireRelease(hub.open(sessionId, owner))(_ => hub.close(sessionId))
+        queue <- hub.attach(sessionId).mapError(_ => Failure.SessionClosed)
+        _     <- serve(engine, hub, pipe, Connection(sessionId, writes, running, terminal, queue))
       yield ()
     }
+    connection.mapError(_.throwable)
 
   private def serve[R](
       engine: Engine[R],
       hub: SessionHub,
       pipe: LinePipe,
-      writes: Semaphore,
-      running: Ref[Chunk[Fiber[Throwable, Unit]]],
-  ): ZIO[R & zio.Scope, Throwable, Unit] =
-    def emit(msg: Message): ZIO[Any, Throwable, Unit] =
-      writes.withPermit(pipe.writeLine(msg.json.toJson))
+      connection: Connection,
+  ): ZIO[R & Scope, Failure, Unit] =
+    def emit(msg: Message): ZIO[Any, Failure, Unit] =
+      connection.writes
+        .withPermit(pipe.writeLine(msg.json.toJson).mapError(Failure.Output(_)))
+        .tapError(error => connection.terminal.fail(error).unit)
 
-    // A failed write interrupts this request so its result is not written after a notification that never landed.
     def send(note: Message.Notification): UIO[Unit] =
       emit(note).catchAll(_ => ZIO.interrupt *> ZIO.unit)
 
-    def write(out: Option[Message]): ZIO[Any, Throwable, Unit] =
+    def write(out: Option[Message]): ZIO[Any, Failure, Unit] =
       out match
         case None      => ZIO.unit
         case Some(msg) => emit(msg)
 
-    // The pipe is the one session opened above. Era still chooses the envelope; the id is how cancel finds the fiber.
     def answer(msg: Message, era: Era): ZIO[R, Nothing, Option[Message]] =
-      engine.respond(msg, Headers.empty, era, Some(SessionId))
+      engine.respond(msg, Headers.empty, era, Some(connection.id))
 
-    def openListen(id: RequestId, params: Json.Obj, era: Era): ZIO[R, Throwable, Unit] =
+    def openListen(id: RequestId, params: Json.Obj, era: Era): ZIO[R, Failure, Unit] =
       engine.openListen(id, params, Headers.empty, era).flatMap {
         case Left(err)       => write(Some(err))
         case Right(messages) => messages.foreach(message => write(Some(message)))
       }
 
-    def release(id: RequestId, self: Promise[Nothing, Fiber[Throwable, Unit]]): UIO[Unit] =
+    def release(id: RequestId, self: Promise[Nothing, Fiber[Failure, Unit]]): UIO[Unit] =
       self.await.flatMap { fiber =>
-        hub.untrack(Some(SessionId), id, fiber) *>
-          running.update(_.filterNot(_ == fiber))
+        hub.untrack(Some(connection.id), id, fiber) *>
+          connection.running.update(_.filterNot(_.fiber == fiber))
       }
 
-    // Track before the body runs. The section is uninterruptible so close cannot observe a half-registered fiber.
-    // `forkScoped` would otherwise keep that uninterruptible flag, and cancel could not stop the tool.
-    def forkRequest(id: RequestId, effect: ZIO[R, Throwable, Unit]): ZIO[R & zio.Scope, Nothing, Unit] =
+    // Register before releasing the body; restore interruption for cancellation and connection shutdown.
+    def forkRequest(id: RequestId, kind: RequestKind, effect: ZIO[R, Failure, Unit]): ZIO[R & Scope, Nothing, Unit] =
       ZIO.uninterruptible {
         for
           gate <- Promise.make[Nothing, Unit]
-          self <- Promise.make[Nothing, Fiber[Throwable, Unit]]
+          self <- Promise.make[Nothing, Fiber[Failure, Unit]]
           body = (gate.await *> effect).interruptible.ensuring(release(id, self))
           fiber <- body.forkScoped
           _     <- self.succeed(fiber)
-          _     <- hub.track(Some(SessionId), id, fiber)
-          _     <- running.update(_ :+ fiber)
+          _     <- hub.track(Some(connection.id), id, fiber)
+          _     <- connection.running.update(_ :+ Running(kind, fiber))
           _     <- gate.succeed(())
         yield ()
       }
 
-    def route(msg: Message, era: Era): ZIO[R & zio.Scope, Throwable, Unit] =
+    def route(msg: Message, era: Era): ZIO[R & Scope, Failure, Unit] =
       msg match
         case Message.Request(_, Methods.Initialize, _) =>
           answer(msg, era).flatMap(write)
         case Message.Request(id, Methods.Listen, params) =>
-          // Not Session.bind: facts are lines of this request, not tool notifications.
-          forkRequest(id, openListen(id, params, era))
+          forkRequest(id, RequestKind.Listen, openListen(id, params, era))
         case Message.Request(id, _, _) =>
-          forkRequest(id, Session.bind(send)(answer(msg, era)).flatMap(write))
+          forkRequest(id, RequestKind.Finite, Session.bind(send)(answer(msg, era)).flatMap(write))
         case _ =>
           answer(msg, era).flatMap(write)
 
-    def drain: ZIO[Any, Throwable, Unit] =
-      running.get.flatMap { fibers =>
-        ZIO.foreachDiscard(fibers) { fiber =>
-          fiber.await.flatMap {
+    def stopPulls: UIO[Unit] =
+      connection.running.get.flatMap { running =>
+        ZIO.foreachDiscard(running.filter(_.kind == RequestKind.Listen))(_.fiber.interrupt.unit)
+      }
+
+    def drain: ZIO[Any, Failure, Unit] =
+      connection.running.get.flatMap { running =>
+        ZIO.foreachDiscard(running.filter(_.kind == RequestKind.Finite)) { request =>
+          request.fiber.await.flatMap {
             case Exit.Success(_)                                => ZIO.unit
             case Exit.Failure(cause) if cause.isInterruptedOnly => ZIO.unit
             case Exit.Failure(cause)                            => ZIO.failCause(cause)
@@ -103,21 +133,24 @@ object Stdio:
         }
       }
 
-    def loop(era: Era): ZIO[R & zio.Scope, Throwable, Unit] =
-      pipe.readLine.flatMap {
-        case None       => drain
+    def loop(era: Era): ZIO[R & Scope, Failure, Unit] =
+      pipe.readLine.mapError(Failure.Input(_)).flatMap {
+        case None       => hub.endSubscriptions(connection.id) *> stopPulls *> drain
         case Some(line) =>
           if line.isBlank then loop(era)
           else
             decode(line) match
               case Left(err)  => emit(err) *> loop(era)
               case Right(msg) =>
-                val next   = eraOf(msg, era)
-                val opened = if next == Era.Session then hub.open(SessionId) else ZIO.unit
-                opened *> route(msg, next) *> loop(next)
+                val next = eraOf(msg, era)
+                route(msg, next) *> loop(next)
       }
 
-    hub.events(SessionId).catchAll(_ => ZStream.empty).foreach(emit).forkScoped *> loop(Era.Stateless)
+    val notifications = ZStream
+      .fromQueue(connection.queue)
+      .foreach(emit)
+      .catchAll(error => connection.terminal.fail(error).unit)
+    notifications.forkScoped *> loop(Era.Stateless).raceFirst(connection.terminal.await)
   end serve
 
   private def decode(line: String): Either[Message, Message] =

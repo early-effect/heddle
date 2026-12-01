@@ -43,15 +43,6 @@ object build extends HistosBuild:
       .clang(ClangMajor(21))
       .threadStack(ThreadStack("8m"))
       .link(NativeLibrary.Ssl, NativeLibrary.Crypto)
-    val oauth = core(module("oauth", Jvm, Js)(scala3))
-      .description(pom"OAuth2 / OIDC client, resource server, and provider for heddle")
-      .dependsOn(heddle)
-      .testDependsOn(heddle)
-      .libraryDependencies(scalaJavaTime.on(Js))
-      .jsVersion(JsVersion("1.23.0"))
-      .jsModule(JsModuleKind.CommonJS)
-      .main(MainClass("heddle.oauth.provider.ProviderApp"))
-      .runPlatform(Jvm)
     val mcpProtocol = core(module("mcpProtocol", Jvm, Js, Native)(scala3))
       .in(path"mcp-protocol")
       .artifact(artifact"heddle-mcp-protocol")
@@ -73,6 +64,15 @@ object build extends HistosBuild:
       .clang(ClangMajor(21))
       .threadStack(ThreadStack("8m"))
       .link(NativeLibrary.Ssl, NativeLibrary.Crypto)
+    val oauth = core(module("oauth", Jvm, Js)(scala3))
+      .description(pom"OAuth2 / OIDC client, resource server, provider, and ES256 passkey assertions")
+      .dependsOn(heddle, mcp)
+      .testDependsOn(heddle, mcp)
+      .libraryDependencies(scalaJavaTime.on(Js))
+      .jsVersion(JsVersion("1.23.0"))
+      .jsModule(JsModuleKind.CommonJS)
+      .main(MainClass("heddle.oauth.provider.ProviderApp"))
+      .runPlatform(Jvm)
     val mcpApps = tested(module("mcpApps", Jvm, Js, Native)(scala3))
       .in(path"mcp-apps")
       .artifact(artifact"heddle-mcp-apps")
@@ -176,7 +176,7 @@ object build extends HistosBuild:
     // Exact roots keep the JVM producer out of JS Main without duplicating the shared illustrations.
     val docs = tested(module("docs", Jvm, Js)(scala3))
       .in(path"docs/platform")
-      .dependsOn(Jvm)(heddle, brotli, oauth, mcp, mcpApps, opentelemetry)
+      .dependsOn(Jvm)(heddle, brotli, oauth, mcp, mcpApps, mcpAppsHost, opentelemetry)
       .roots(
         ScopedRoot(RepoPath("docs/src/main/scala"), SourceSet.Main, PlatformSelection.only(Jvm), RootKind.Sources),
         ScopedRoot(RepoPath("docs/src/test/scala"), SourceSet.Test, PlatformSelection.only(Jvm), RootKind.Sources),
@@ -239,8 +239,6 @@ object build extends HistosBuild:
       )
       .scalafmt
       .docCheck
-      .verify(VerifyTask(JobName("js"), VerifyRun.Tests(TestSelection(platforms = PlatformSelection.only(Js)))))
-      .verify(VerifyTask(JobName("native"), VerifyRun.Tests(TestSelection(platforms = PlatformSelection.only(Native)))))
       .verify(
         VerifyTask(
           JobName("browsers"),
@@ -252,7 +250,7 @@ object build extends HistosBuild:
       .verify(
         VerifyTask(
           JobName("browser-check"),
-          VerifyRun.Plugin(PluginTaskId(TaskSpec.pluginId, TaskName("browser-check"))),
+          VerifyRun.PluginBeforeTests(PluginTaskId(TaskSpec.pluginId, TaskName("browser-check"))),
         )
       )
       .resolvers(

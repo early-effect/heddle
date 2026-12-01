@@ -10,7 +10,7 @@ enum ClientRequest:
   case Discover
   case Initialize(protocolVersion: ProtocolVersion, capabilities: Json.Obj, clientInfo: Option[Implementation])
   case ListTools(cursor: Option[String])
-  case CallTool(name: ToolName, arguments: Json.Obj)
+  case CallTool(name: ToolName, arguments: Json.Obj, meta: Json.Obj = Json.Obj())
   case ListResources(cursor: Option[String])
   case ListResourceTemplates(cursor: Option[String])
   case ReadResource(uri: String)
@@ -50,7 +50,7 @@ enum ClientRequest:
       case Discover                                => Methods.Discover
       case Initialize(_, _, _)                     => Methods.Initialize
       case ListTools(_)                            => Methods.ListTools
-      case CallTool(_, _)                          => Methods.CallTool
+      case CallTool(_, _, _)                       => Methods.CallTool
       case ListResources(_)                        => Methods.ListResources
       case ListResourceTemplates(_)                => Methods.ListResourceTemplates
       case ReadResource(_)                         => Methods.ReadResource
@@ -72,8 +72,11 @@ enum ClientRequest:
           Chunk("protocolVersion" -> Json.Str(v.value), "capabilities" -> caps) ++
             Chunk.fromIterable(info.flatMap(_.toJsonAST.toOption).map("clientInfo" -> _))
         )
-      case ListTools(c)             => cursor(c)
-      case CallTool(n, args)        => Json.Obj("name" -> Json.Str(n.value), "arguments" -> args)
+      case ListTools(c)            => cursor(c)
+      case CallTool(n, args, meta) =>
+        val fields = Chunk("name" -> Json.Str(n.value), "arguments" -> args) ++
+          Chunk.fromIterable(Option.when(meta.fields.nonEmpty)("_meta" -> meta))
+        Json.Obj(fields)
       case ListResources(c)         => cursor(c)
       case ListResourceTemplates(c) => cursor(c)
       case ReadResource(uri)        => Json.Obj("uri" -> Json.Str(uri))
@@ -224,7 +227,11 @@ object ClientRequest:
         case None              => Right(Json.Obj())
         case Some(o: Json.Obj) => Right(o)
         case Some(_)           => Left(RpcError.InvalidParams("arguments must be a JSON object"))
-    yield CallTool(name, args)
+      meta <- p.get("_meta") match
+        case None              => Right(Json.Obj())
+        case Some(o: Json.Obj) => Right(o)
+        case Some(_)           => Left(RpcError.InvalidParams("_meta must be an object"))
+    yield CallTool(name, args, meta)
 
   private def listen(p: Json.Obj): Either[RpcError, ClientRequest] =
     for

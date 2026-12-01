@@ -24,7 +24,7 @@ How-to lives in [The hub](the-hub.html) and [Domain is data](domain-is-data.html
 | `heddle-mcp-apps` | heddle-mcp | [MCP Apps](mcp-apps.html): sheds of typed grants, `ui://` views, `_meta.ui`, and the policy a host clamps |
 | `heddle-mcp-apps-host` | heddle-mcp-apps | JVM / JS host adapters |
 | `heddle-mcp-apps-frame` | heddle-mcp-apps-host | JS frame adapter |
-| `heddle-oauth` | heddle | JOSE, resource server, OAuth client, OIDC provider |
+| `heddle-oauth` | heddle, heddle-mcp | JOSE, resource server, OAuth client, OIDC provider, ES256 passkey assertions |
 | `heddle-brotli` | heddle | RFC 7932 `br` encoder / decoder (no JNI) |
 | `heddle-opentelemetry` | heddle, zio-opentelemetry | JVM tracing adapter |
 
@@ -43,6 +43,8 @@ packages. Datastar `readSignals` is an extension on `Request`.
 | `Client` | pooled HTTP/1.1 | `fetch` | pooled HTTP/1.1 (`getaddrinfo`, verified OpenSSL) |
 | `Files` | nio | `node:fs` + `SafePath` | nio + `SafePath` |
 | Digest / RS256 | `java.security` | `node:crypto` | OpenSSL |
+| ES256 (P-256 verify) | `java.security` | unavailable | unavailable |
+| Passkey credential file | yes | no (`Unavailable`) | no module |
 | MCP HTTP + stdio | yes | yes | yes |
 | MCP event webhook POST | yes | no (`Unavailable`) | no (`Unavailable`) |
 | MCP subscription file | yes | no (`Unavailable`) | no (`Unavailable`) |
@@ -175,6 +177,7 @@ the message.
 | `ToolName.from`, `ExtensionId.from` | `ToolNameError`, `ExtensionIdError` |
 | `UiUri.from`, `Origin.from` | `UiUriError`, `OriginError` |
 | `Jose.verify`, `Jose.parseJwks` | `JoseError`, carried by `OAuthError.InvalidToken` |
+| `Passkeys.verifier`, `CoseKey.p256` | `WebAuthnFault`, `CoseError` |
 | `Rsa`, `Jose.sign` | `RsaError`, carried by `OAuthError.Crypto` |
 
 A literal checks the same rules at compile time: `ToolName("no spaces")` does not compile, and

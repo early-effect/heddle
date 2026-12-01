@@ -26,7 +26,7 @@ extension [R](mcp: Mcp[R])
     val served   = ServedResource(
       resource,
       ZIO.succeed(Chunk(ResourceContents.Text(shed.uri.value, Some(UiMeta.MimeType), html, Some(meta)))),
-    )
+    ).public
     val launchOk =
       if shed.launch.visibility.model then Right(())
       else Left(NonEmptyChunk(AppBuildError.LaunchNotForModel(shed.launch.toolName)))

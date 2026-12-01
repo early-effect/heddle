@@ -1,7 +1,7 @@
 package heddle.mcp.server
 
 import heddle.http.header.Headers
-import heddle.mcp.ServedResource
+import heddle.mcp.{ResourceAccessError, ResourceOperation, ResourceRequest, ServedResource, SessionOwner}
 import heddle.mcp.events.EventGateway
 import heddle.mcp.protocol.*
 import zio.json.*
@@ -16,6 +16,7 @@ final case class Offer[-R](
     extensions: Map[ExtensionId, Json.Obj],
     streams: Chunk[OperationStream[R]] = Chunk.empty,
     events: EventGateway[R] = EventGateway.none,
+    owner: Option[Headers => ZIO[R, ResourceAccessError, SessionOwner]] = None,
 )
 
 /** Answers MCP requests from typed messages. Transports parse bytes and pick the [[heddle.mcp.protocol.Era]]; this
@@ -31,6 +32,19 @@ final class Engine[-R](
   private val byName: Map[ToolName, ToolCall[R]]          = offer.tools.map(t => t.tool.name -> t).toMap
   private val byStream: Map[ToolName, OperationStream[R]] = offer.streams.map(s => s.name -> s).toMap
   private val byUri: Map[String, ServedResource[R]]       = offer.resources.map(r => r.resource.uri -> r).toMap
+
+  def owner(headers: Headers): ZIO[R, RpcError, Option[SessionOwner]] =
+    offer.owner match
+      case None          => ZIO.none
+      case Some(resolve) => resolve(headers).mapError(accessError).asSome
+
+  private def context(headers: Headers, session: Option[String]): ZIO[R, RpcError, ResourceRequest] =
+    (if session.isDefined then hub.owner(session) else owner(headers)).map(ResourceRequest(headers, session, _))
+
+  private def accessError(error: ResourceAccessError): RpcError =
+    error match
+      case ResourceAccessError.Forbidden(_)   => RpcError.Forbidden(None)
+      case ResourceAccessError.Unavailable(_) => RpcError.Internal("Resource unavailable")
 
   /** `tools` always; `resources` when there are any; `extensions` as `server/discover` and `initialize` send them. */
   val capabilities: Json.Obj =
@@ -145,21 +159,21 @@ final class Engine[-R](
       case (ClientRequest.Discover, Era.Stateless)          => ZIO.right(discover)
       case (ClientRequest.Initialize(_, _, _), Era.Session) =>
         ZIO.right(Envelope.initialize(server, capabilities, instructions))
-      case (ClientRequest.Ping, _)                 => ZIO.right(Envelope.complete())
-      case (ClientRequest.ListTools(_), _)         => ZIO.right(listTools)
-      case (ClientRequest.CallTool(name, args), _) =>
+      case (ClientRequest.Ping, _)                       => ZIO.right(Envelope.complete())
+      case (ClientRequest.ListTools(_), _)               => ZIO.right(listTools)
+      case (ClientRequest.CallTool(name, args, meta), _) =>
         byName.get(name) match
           case None       => ZIO.left(RpcError.InvalidParams(s"Unknown tool: ${name.value}"))
-          case Some(tool) => tool.call(args, headers).map(r => Right(Envelope.complete(encoded(r))))
+          case Some(tool) => tool.call(args, headers, meta).map(r => Right(Envelope.complete(encoded(r))))
       case (ClientRequest.ListResources(_), _) =>
         ZIO.right(listed("resources", Json.Arr(offer.resources.map(r => encoded(r.resource)))))
       case (ClientRequest.ListResourceTemplates(_), _) =>
         ZIO.right(listed("resourceTemplates", Json.Arr()))
-      case (ClientRequest.ReadResource(uri), _)                => read(uri)
+      case (ClientRequest.ReadResource(uri), _)                => read(uri, headers, session)
       case (ClientRequest.SubscribeResource(uri), Era.Session) =>
-        membership(session, uri, subscribe = true, "resources/subscribe")
+        membership(session, uri, ResourceOperation.Subscribe, headers)
       case (ClientRequest.UnsubscribeResource(uri), Era.Session) =>
-        membership(session, uri, subscribe = false, "resources/unsubscribe")
+        membership(session, uri, ResourceOperation.Unsubscribe, headers)
       case (ClientRequest.SubscribeResource(_), Era.Stateless) =>
         ZIO.left(RpcError.InvalidRequest("resources/subscribe needs a session"))
       case (ClientRequest.UnsubscribeResource(_), Era.Stateless) =>
@@ -176,32 +190,35 @@ final class Engine[-R](
         )
       case (other, _) => ZIO.left(RpcError.methodNotFound(other.method))
 
-  private def read(uri: String): ZIO[R, Nothing, Either[RpcError, Json.Obj]] =
+  private def read(
+      uri: String,
+      headers: Headers,
+      session: Option[String],
+  ): ZIO[R, Nothing, Either[RpcError, Json.Obj]] =
     byUri.get(uri) match
       case None         => ZIO.left(RpcError.ResourceNotFound(s"Resource not found: $uri"))
       case Some(served) =>
-        served.read.fold(
-          e => Left(RpcError.Internal(s"Resource $uri is unavailable: ${e.reason}")),
-          contents => Right(Envelope.complete(encoded(ReadResourceResult(contents)))),
-        )
+        (for
+          request  <- context(headers, session)
+          _        <- served.gate(request, ResourceOperation.Read).mapError(accessError)
+          contents <- served.read(request).mapError(accessError)
+        yield Envelope.complete(encoded(ReadResourceResult(contents)))).either
 
-  /** Subscribe requires the resource. Unsubscribe of a missing URI is still success: the client is already done. */
   private def membership(
       session: Option[String],
       uri: String,
-      subscribe: Boolean,
-      method: String,
+      operation: ResourceOperation.Subscribe.type | ResourceOperation.Unsubscribe.type,
+      headers: Headers,
   ): ZIO[R, Nothing, Either[RpcError, Json.Obj]] =
-    session match
-      case None     => ZIO.left(RpcError.InvalidRequest(s"$method needs a session"))
-      case Some(id) =>
-        if subscribe && !byUri.contains(uri) then ZIO.left(RpcError.ResourceNotFound(s"Resource not found: $uri"))
-        else
-          val changed = if subscribe then hub.subscribe(id, uri) else hub.unsubscribe(id, uri)
-          changed.map {
-            case false => Left(RpcError.InvalidRequest("unknown session"))
-            case true  => Right(Envelope.complete())
-          }
+    (for
+      id      <- ZIO.fromOption(session).orElseFail(RpcError.InvalidRequest("resource membership needs a session"))
+      served  <- ZIO.fromOption(byUri.get(uri)).orElseFail(RpcError.ResourceNotFound(s"Resource not found: $uri"))
+      request <- context(headers, session)
+      _       <- served.gate(request, operation).mapError(accessError)
+      _       <- operation match
+        case ResourceOperation.Subscribe   => hub.subscribe(id, uri, served.acquire(request)).mapError(accessError)
+        case ResourceOperation.Unsubscribe => hub.unsubscribe(id, uri).mapError(accessError)
+    yield Envelope.complete()).either
 
   private def frames(id: RequestId, era: Era, facts: ZStream[R, Nothing, StreamFact]): ZStream[R, Nothing, Message] =
     ZStream.succeed(acknowledged(id)) ++

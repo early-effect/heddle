@@ -5,6 +5,7 @@ import heddle.endpoint.{Api, BoundOp, OpArgs, Schema, SchemaJson}
 import heddle.http.Response
 import heddle.http.header.{AuthScheme, Authorization, Headers}
 import heddle.http.header.Authorization.given
+import heddle.mcp.approval.StepUp
 import heddle.mcp.auth.ProtectedResource
 import heddle.mcp.events.{
   Delivery,
@@ -20,6 +21,7 @@ import heddle.mcp.events.{
   VerificationPolicy,
 }
 import heddle.mcp.protocol.{
+  CallToolResult,
   Era,
   EventName,
   ExtensionId,
@@ -52,9 +54,38 @@ final class Mcp[-R] private (
 ):
   private val hub = new SessionHub
 
-  /** Tells every session that subscribed to `uri`. A session that did not subscribe hears nothing. */
+  /** Public broadcasts only reach resources explicitly declared public. */
   def resourceUpdated(uri: String): UIO[Unit] =
-    hub.publish(Message.Notification(Notifications.ResourceUpdated, Json.Obj("uri" -> Json.Str(uri))), Some(uri))
+    ZIO
+      .when(offer.resources.exists(r => r.resource.uri == uri && r.publicAccess)) {
+        hub.publish(Message.Notification(Notifications.ResourceUpdated, Json.Obj("uri" -> Json.Str(uri))), Some(uri))
+      }
+      .unit
+
+  /** Notifies only this owner's subscribed sessions. This routes a private update; it does not partition resource
+    * storage or reauthorize an existing subscription.
+    *
+    * {{{
+    * mcp.resourceUpdated(SessionOwner("alice"), "notes://inbox")
+    * }}}
+    */
+  def resourceUpdated(owner: SessionOwner, uri: String): UIO[Unit] =
+    hub.publish(
+      Message.Notification(Notifications.ResourceUpdated, Json.Obj("uri" -> Json.Str(uri))),
+      Some(uri),
+      Some(owner),
+    )
+
+  /** Resolves a stable owner from the verified principal for each HTTP request and once per stdio connection. Missing
+    * authentication must fail. HTTP sessions bind the initializing owner; later requests must resolve to the same owner
+    * before reading or mutating session state. Stdio uses the service environment supplied for that connection.
+    *
+    * {{{
+    * mcp.withSessionOwner(_ => ZIO.serviceWithZIO[VerifiedPrincipal](_.sessionOwner))
+    * }}}
+    */
+  def withSessionOwner[R1](resolve: Headers => ZIO[R1, ResourceAccessError, SessionOwner]): Mcp[R & R1] =
+    new Mcp(server, offer.copy(owner = Some(resolve)), catalogOps, instructions, path, registry)
 
   /** Tells every open session that `tools/list` changed. */
   def toolsChanged: UIO[Unit] =
@@ -88,7 +119,43 @@ final class Mcp[-R] private (
 
   def withTool[R1](t: ToolCall[R1]): Either[NonEmptyChunk[McpBuildError], Mcp[R & R1]] =
     if offer.tools.exists(_.tool.name == t.tool.name) then Left(NonEmptyChunk(McpBuildError.DuplicateTool(t.tool.name)))
-    else Right(new Mcp(server, offer.copy(tools = offer.tools :+ t), catalogOps, instructions, path, registry))
+    else Right(install(offer.tools :+ t))
+
+  /** [[heddle.mcp.approval.Approval.StepUp]] on `name`. A read-only tool is refused. A tool already stepped up is left
+    * as it is. `invoke` calls the guarded tool, so the catalog cannot skip the ceremony.
+    */
+  def requireStepUp(name: ToolName): Either[NonEmptyChunk[McpBuildError], Mcp[R & StepUp.Env]] =
+    offer.tools.indexWhere(_.tool.name == name) match
+      case -1 =>
+        catalogOps.find(_.endpoint.doc.toolName == name.value) match
+          case None     => Left(NonEmptyChunk(McpBuildError.NoSuchTool(name)))
+          case Some(op) =>
+            ToolCall.bound(op).left.map(NonEmptyChunk(_)).flatMap { bound =>
+              if StepUp.readOnly(bound.tool) then Left(NonEmptyChunk(McpBuildError.ReadOnlyStepUp(name)))
+              else Right(install(offer.tools :+ StepUp.guard(server.name, bound)))
+            }
+      case i =>
+        val current = offer.tools(i)
+        if StepUp.armed(current.tool) then Right(this)
+        else if StepUp.readOnly(current.tool) then Left(NonEmptyChunk(McpBuildError.ReadOnlyStepUp(name)))
+        else Right(install(offer.tools.updated(i, StepUp.guard(server.name, current))))
+
+  private def install[R1 <: R](tools: Chunk[ToolCall[R1]]): Mcp[R1] =
+    new Mcp(
+      server,
+      Offer[R1](
+        Mcp.retarget(tools, catalogOps),
+        offer.resources,
+        offer.extensions,
+        offer.streams,
+        offer.events,
+        offer.owner,
+      ),
+      catalogOps,
+      instructions,
+      path,
+      registry,
+    )
 
   /** Resources clients list and read. A taken URI, here or already on the server, is a build error. */
   def withResources[R1](served: ServedResource[R1]*): Either[NonEmptyChunk[McpBuildError], Mcp[R & R1]] =
@@ -106,9 +173,16 @@ final class Mcp[-R] private (
     */
   def withToolMeta(name: ToolName, meta: Json.Obj): Either[NonEmptyChunk[McpBuildError], Mcp[R]] =
     def merged(t: ToolCall[R]): ToolCall[R] =
-      val base = t.tool.meta.getOrElse(Json.Obj())
-      val next = Json.Obj(base.fields.filterNot((k, _) => meta.fields.exists(_._1 == k)) ++ meta.fields)
-      ToolCall(t.tool.copy(meta = Some(next)))(t.call)
+      val base     = t.tool.meta.getOrElse(Json.Obj())
+      val incoming = meta.fields.filterNot(_._1 == StepUp.ApprovalKey)
+      val kept     = base.fields.filterNot((key, _) => incoming.exists(_._1 == key))
+      val next     = Json.Obj(kept ++ incoming)
+      new ToolCall[R]:
+        val tool: Tool                                                              = t.tool.copy(meta = Some(next))
+        def call(args: Json.Obj, headers: Headers): ZIO[R, Nothing, CallToolResult] =
+          t.call(args, headers)
+        override def call(args: Json.Obj, headers: Headers, requestMeta: Json.Obj): ZIO[R, Nothing, CallToolResult] =
+          t.call(args, headers, requestMeta)
     offer.tools.indexWhere(_.tool.name == name) match
       case -1 =>
         catalogOps.find(_.endpoint.doc.toolName == name.value) match
@@ -226,7 +300,8 @@ final class Mcp[-R] private (
         case Left(error)  => Left(NonEmptyChunk(error))
         case Right(event) =>
           val gateway = EventGateway.live[R & Events.Env](registry.read)
-          val next    = Offer[R & Events.Env](offer.tools, offer.resources, offer.extensions, offer.streams, gateway)
+          val next    =
+            Offer[R & Events.Env](offer.tools, offer.resources, offer.extensions, offer.streams, gateway, offer.owner)
           Right(new Mcp(server, next, catalogOps, instructions, path, registry.copy(decls = registry.decls :+ event)))
 
   private def copy(instructions: Option[String] = instructions, path: String = path): Mcp[R] =
@@ -296,6 +371,17 @@ object Mcp:
     ): Either[NonEmptyChunk[McpBuildError], Mcp[R & R1]] =
       mcp.withTool(native(name, description, f))
 
+    /** The same tool as [[apply]], and [[heddle.mcp.approval.Approval.StepUp]] on it. */
+    def stepUp[R1, E, B](f: A => ZIO[R1, E, B])(using
+        Schema[A],
+        JsonCodec[A],
+        ToolError[E],
+        Schema[B],
+        JsonCodec[B],
+    ): Either[NonEmptyChunk[McpBuildError], Mcp[R & R1 & StepUp.Env]] =
+      apply(f).flatMap(_.requireStepUp(name))
+  end ToolBuilder
+
   def native[R, A, E, B](name: ToolName, description: String, f: A => ZIO[R, E, B])(using
       sa: Schema[A],
       ja: JsonCodec[A],
@@ -321,9 +407,19 @@ object Mcp:
           )
     }
 
+  private val InvokeName: ToolName = ToolName("invoke")
+  private val SearchName: ToolName = ToolName("search_operations")
+
+  private def retarget[R](tools: Chunk[ToolCall[R]], ops: Chunk[BoundOp[R, ?, ?, ?]]): Chunk[ToolCall[R]] =
+    tools.indexWhere(_.tool.name == InvokeName) match
+      case -1 => tools
+      case i  =>
+        val byName = ops.map(op => op.endpoint.doc.toolName -> op).toMap
+        tools.updated(i, invokeTool(byName, tools))
+
   private def catalogTools[R](ops: Chunk[BoundOp[R, ?, ?, ?]]): Chunk[ToolCall[R]] =
     val byName = ops.map(o => o.endpoint.doc.toolName -> o).toMap
-    Chunk(searchTool(ops), invokeTool(byName))
+    Chunk(searchTool(ops), invokeTool(byName, Chunk.empty))
 
   private def searchTool[R](ops: Chunk[BoundOp[R, ?, ?, ?]]): ToolCall[R] =
     val schema = Json.Obj(
@@ -357,7 +453,7 @@ object Mcp:
       ZIO.succeed(ToolCall.success(Json.Obj("operations" -> found), None))
     }
 
-  private def invokeTool[R](byName: Map[String, BoundOp[R, ?, ?, ?]]): ToolCall[R] =
+  private def invokeTool[R](byName: Map[String, BoundOp[R, ?, ?, ?]], listed: Chunk[ToolCall[R]]): ToolCall[R] =
     val schema = Json.Obj(
       "type"       -> Json.Str("object"),
       "properties" -> Json.Obj(
@@ -366,19 +462,28 @@ object Mcp:
       ),
       "required" -> Json.Arr(Json.Str("operationId")),
     )
-    val tool = Tool(ToolName("invoke"), description = Some("Invoke an API operation by name"), inputSchema = schema)
-    ToolCall(tool) { (args, headers) =>
-      val inner = args.get("arguments").collect { case o: Json.Obj => o }.getOrElse(Json.Obj())
-      args.get("operationId").collect { case Json.Str(s) => s } match
-        case None     => ZIO.succeed(ToolCall.failed("missing operationId"))
-        case Some(id) =>
-          byName.get(id) match
-            case None     => ZIO.succeed(ToolCall.failed(s"Unknown operation: $id"))
-            case Some(op) =>
-              ToolCall.bound(op) match
-                case Left(e)  => ZIO.succeed(ToolCall.failed(e.message))
-                case Right(t) => t.call(inner, headers)
-    }
+    val declared = Tool(InvokeName, description = Some("Invoke an API operation by name"), inputSchema = schema)
+    new ToolCall[R]:
+      val tool: Tool                                                              = declared
+      def call(args: Json.Obj, headers: Headers): ZIO[R, Nothing, CallToolResult] =
+        call(args, headers, Json.Obj())
+
+      override def call(args: Json.Obj, headers: Headers, meta: Json.Obj): ZIO[R, Nothing, CallToolResult] =
+        val inner = args.get("arguments").collect { case o: Json.Obj => o }.getOrElse(Json.Obj())
+        args.get("operationId").collect { case Json.Str(s) => s } match
+          case None     => ZIO.succeed(ToolCall.failed("missing operationId"))
+          case Some(id) =>
+            listed.find(t => t.tool.name.value == id && t.tool.name != InvokeName && t.tool.name != SearchName) match
+              case Some(found) => found.call(inner, headers, meta)
+              case None        =>
+                byName.get(id) match
+                  case None     => ZIO.succeed(ToolCall.failed(s"Unknown operation: $id"))
+                  case Some(op) =>
+                    ToolCall.bound(op) match
+                      case Left(e)  => ZIO.succeed(ToolCall.failed(e.message))
+                      case Right(t) => t.call(inner, headers, meta)
+    end new
+  end invokeTool
 
   final class EventBuilder[-R, In, Data](mcp: Mcp[R], name: EventName, description: String):
     def pollAndWebhook(
@@ -431,7 +536,7 @@ object Mcp:
       val reg     = mcp.registered
       val base    = mcp.offered
       val gateway = EventGateway.live[R & R1](read)
-      val offered = Offer[R & R1](base.tools, base.resources, base.extensions, base.streams, gateway)
+      val offered = Offer[R & R1](base.tools, base.resources, base.extensions, base.streams, gateway, base.owner)
       mcp.rebuild(
         offered,
         EventRegistry[R & R1](reg.decls, reg.policy, reg.verification, read, reg.allow),

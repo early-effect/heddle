@@ -1,13 +1,19 @@
 package heddle.docs
 
 import heddle.*
-import heddle.crypto.Rsa
+import heddle.crypto.{Digest, P256, Rsa}
+import heddle.mcp.approval.WebAuthnFault
 import heddle.oauth.jose.{Jose, SigningKey, TokenClaims}
+import heddle.oauth.passkey.{PasskeyPolicy, PasskeyStore, Passkeys, UserVerification}
 import heddle.oauth.rs.JwtVerifier
 import specular.*
 import specular.ziotest.DocSpecSuite
 import zio.*
+import zio.json.ast.Json
 import zio.test.*
+
+import java.nio.charset.StandardCharsets
+import java.util.Base64
 
 object Auth extends DocSpecSuite:
 
@@ -73,6 +79,39 @@ same process. Seed user `ada` / `ada`. Machine client `machine` / `secret`.
 Do not put a second authorization server inside `heddle-mcp`. Resource-server JWT verify is the
 adapter MCP HTTP already expects.
 """,
+    ),
+    section("Passkeys")(
+      md"""
+MCP Apps step-up calls [[heddle.mcp.approval.WebAuthnVerifier]]. Without a verifier,
+[[heddle.mcp.approval.WebAuthnVerifier.notConfigured]] refuses every assertion.
+`heddle.oauth.passkey.Passkeys.verifier` is the ES256 check: the challenge bytes, an origin on
+the allowlist, the UP flag, UV when the policy requires it, the SHA-256 of the relying party id,
+and the signature over `authenticatorData || SHA-256(clientDataJSON)`. The signature is COSE
+`r || s`. The JVM verifies it with `java.security`. JS and Native refuse with
+`WebAuthnFault.NotConfigured` until they grow a P-256 body.
+
+Credentials (id, public COSE key, sign count, user handle) live in [[heddle.oauth.passkey.PasskeyStore]].
+`PasskeyStore.memory` is the default. `PasskeyStore.file` is JVM-only. An empty origin set
+accepts nothing. A counter may stay at zero. Any other value has to move forward.
+""",
+      exampleZIO {
+        val policy                = PasskeyPolicy("example.com", Set("https://example.com"), UserVerification.Preferred)
+        val challenge             = "abc"
+        val client                = """{"type":"webauthn.get","challenge":"YWJj","origin":"https://example.com"}"""
+        val auth                  = new Array[Byte](37)
+        def b64(raw: Array[Byte]) = Base64.getUrlEncoder.withoutPadding.encodeToString(raw)
+        val assertion             = Json.Obj(
+          "credentialId"      -> Json.Str(b64("cred".getBytes(StandardCharsets.UTF_8))),
+          "authenticatorData" -> Json.Str(b64(auth)),
+          "clientDataJSON"    -> Json.Str(b64(client.getBytes(StandardCharsets.UTF_8))),
+          "signature"         -> Json.Str(b64(new Array[Byte](64))),
+        )
+        ZIO
+          .serviceWithZIO[heddle.mcp.approval.WebAuthnVerifier](_.verify(challenge, assertion).either)
+          .provide(PasskeyStore.memory, P256.live, Digest.live, Passkeys.verifier(policy))
+      }.assert { refused =>
+        assertTrue(refused == Left(WebAuthnFault.UserPresent))
+      },
     ),
   )
 end Auth

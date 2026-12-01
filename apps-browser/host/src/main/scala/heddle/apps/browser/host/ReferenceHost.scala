@@ -6,7 +6,7 @@ import heddle.mcp.apps.{HostPolicy, Origin}
 import heddle.mcp.apps.frame.{Frame, RelayMode}
 import heddle.mcp.apps.host.*
 import heddle.mcp.client.McpClient
-import heddle.mcp.protocol.{Implementation, ToolName}
+import heddle.mcp.protocol.{CanonicalArgs, Implementation, ToolName}
 import scala.scalajs.js
 import scala.scalajs.js.annotation.JSGlobal
 import zio.*
@@ -29,7 +29,7 @@ object ReferenceHost extends ZIOAppDefault:
 
   def run =
     program
-      .provideSome[Scope](HashPins.inMemory, Audit.layer(), ConsentGate.remembering(Dialog.ask), Client.live)
+      .provideSome[Scope](HashPins.inMemory, Audit.layer(), ConsentGate.rememberingAnswer(Dialog.ask), Client.live)
       .catchAll(e => ZIO.logError(s"reference host: $e"))
 
   private def program =
@@ -95,37 +95,55 @@ end ReferenceHost
 
 /** The host's consent dialog, on the host page's own origin: the one answerer a view can never reach. */
 object Dialog:
-  /** A page with no body cannot show the question, so nobody consented: `Cancelled`. */
-  def ask(request: ConsentRequest): UIO[ConsentOutcome] =
+  /** A page with no body cannot show the question, so nobody consented: `Cancelled`. The pattern select defaults to
+    * exact arguments. `consent-pattern-extra` adds JSON values for an `oneof` choice, one per line.
+    */
+  def ask(request: ConsentRequest): UIO[ConsentAnswer] =
     ZIO
       .scoped(
         ZIO.foreach(dom.document.body) { body =>
           for
-            box    <- ZIO.acquireRelease(ZIO.succeed(render(request, body)))(b => ZIO.succeed(b.remove()))
+            shown  <- ZIO.acquireRelease(ZIO.succeed(render(request, body)))(b => ZIO.succeed(b.box.remove()))
             choice <- ZStream
               .mergeAllUnbounded()(
-                answers.map((id, outcome) => box.querySelector(s"#$id").fold(ZStream.empty)(clicks(_).as(outcome)))*
+                answers
+                  .map((id, outcome) => shown.box.querySelector(s"#$id").fold(ZStream.empty)(clicks(_).as(outcome)))*
               )
               .runHead
+              .map(_.map { outcome =>
+                val extra = shown.extra.value.split('\n').toList.filter(_.trim.nonEmpty)
+                ConsentAnswer(
+                  outcome,
+                  Some(PatternChoice.from(request.arguments, shown.pattern.value, Chunk.from(extra))),
+                )
+              })
           yield choice
         }
       )
-      .map(_.flatten.getOrElse(ConsentOutcome.Cancelled))
+      .map(_.flatten.getOrElse(ConsentAnswer(ConsentOutcome.Cancelled)))
 
   private val answers = List(
-    "consent-allow-once"    -> ConsentOutcome.AllowOnce,
-    "consent-allow-session" -> ConsentOutcome.AllowForSession,
-    "consent-reject"        -> ConsentOutcome.Rejected,
+    "consent-allow-once"          -> ConsentOutcome.AllowOnce,
+    "consent-allow-session"       -> ConsentOutcome.AllowForSession,
+    "consent-allow-until-revoked" -> ConsentOutcome.AllowUntilRevoked,
+    "consent-reject"              -> ConsentOutcome.Rejected,
   )
 
-  private def render(request: ConsentRequest, body: dom.HTMLElement): dom.HTMLDivElement =
+  private final case class Shown(
+      box: dom.HTMLDivElement,
+      pattern: dom.HTMLSelectElement,
+      extra: dom.HTMLTextAreaElement,
+  )
+
+  private def render(request: ConsentRequest, body: dom.HTMLElement): Shown =
     val box = dom.document.createElement(dom.HtmlTag.div)
     box.setAttribute("id", "consent")
     val text   = dom.document.createElement(dom.HtmlTag.p)
     val action = request.summary.map(_.trim).filter(_.nonEmpty).getOrElse(request.tool.value)
     text.textContent = Some(s"$action on ${request.server.value}?")
-    val _ = box.appendChild(text)
-    request.arguments.fields.foreach { (name, value) =>
+    val _         = box.appendChild(text)
+    val canonical = CanonicalArgs.obj(request.arguments)
+    canonical.fields.foreach { (name, value) =>
       val row   = dom.document.createElement(dom.HtmlTag.p)
       val shown = value match
         case Json.Str(s)  => s
@@ -136,6 +154,30 @@ object Dialog:
       row.textContent = Some(s"$name: $shown")
       val _ = box.appendChild(row)
     }
+    val pattern = dom.document.createElement(dom.HtmlTag.select)
+    pattern.setAttribute("id", "consent-pattern")
+    def option(token: String, label: String): Unit =
+      val item = dom.document.createElement(dom.HtmlTag.option)
+      item.value = token
+      item.textContent = Some(label)
+      val _ = pattern.appendChild(item)
+    option("exact", "Exactly these arguments")
+    canonical.fields.zipWithIndex.foreach { case ((name, value), index) =>
+      val shown = value match
+        case Json.Str(s) => s
+        case other       => other.toJson
+      option(s"eq:$index", s"$name equals $shown")
+      value match
+        case Json.Str(raw) if heddle.mcp.apps.host.CanonicalPath.from(raw).isDefined =>
+          option(s"prefix:$index", s"$name is under $raw")
+        case _ => ()
+      option(s"oneof:$index", s"$name is one of the values below")
+    }
+    val extra = dom.document.createElement(dom.HtmlTag.textarea)
+    extra.setAttribute("id", "consent-pattern-extra")
+    extra.placeholder = "One JSON value per line, for a one-of pattern"
+    val _ = box.appendChild(pattern)
+    val _ = box.appendChild(extra)
     answers.foreach { (id, outcome) =>
       val b = dom.document.createElement(dom.HtmlTag.button)
       b.setAttribute("id", id)
@@ -143,7 +185,7 @@ object Dialog:
       val _ = box.appendChild(b)
     }
     val _ = body.appendChild(box)
-    box
+    Shown(box, pattern, extra)
 
   /** One element per click; the listener comes off when the stream ends. */
   def clicks(target: dom.EventTarget): ZStream[Any, Nothing, Unit] =

@@ -126,7 +126,10 @@ final case class Mount(
       _     <- ended.await.zipRight(calls.close(Exit.unit)).forkScoped
       talk = Mount.Conversation(this, port, frame, gate, audit, state, ended, leaving, pending, logs, calls)
       _ <- talk.drainLogs.forkScoped
-      _ <- server.session.notifications
+      // Subscribe on this fiber. A list change published after `serve` returns must not depend on the
+      // consumer fiber having reached `ZStream.fromHub` yet: a sliding hub drops what nobody has subscribed to.
+      notes <- server.session.openNotifications
+      _     <- notes
         .catchAll(_ => ZStream.empty)
         .filter(talk.forwardNotice)
         .foreach(talk.send)
@@ -296,18 +299,19 @@ object Mount:
 
     /** The shed gate, then the one consent gate, then the server. Nothing reaches the server that both did not pass. */
     private def callTool(id: RequestId, name: ToolName, arguments: Json.Obj): UIO[Unit] =
-      val action = Action.Request("tools/call", Some(name), Some(Digest.of(arguments.toJson)))
+      val canonical = CanonicalArgs.obj(arguments)
+      val action    = Action.Request("tools/call", Some(name), Some(Digest.of(canonical.toJson)))
       if !view.admits(name) then
         record(action, Decision.Denied(Denial.NotLinked(name))) *> fail(id, refused(Denial.NotLinked(name)))
       else
-        gate.decide(ConsentRequest(view.server, view.uri, name, arguments, view.summary(name))).flatMap { outcome =>
+        gate.decide(ConsentRequest(view.server, view.uri, name, canonical, view.summary(name))).flatMap { outcome =>
           record(action, Decision.ConsentAsked(outcome)) *> {
             if !outcome.allows then
               record(action, Decision.Denied(Denial.ConsentRefused(outcome))) *>
                 fail(id, refused(Denial.ConsentRefused(outcome)))
             else
               record(action, Decision.Allowed) *>
-                call(Cleared(name, arguments)).foldZIO(
+                call(Cleared(name, canonical)).foldZIO(
                   e => fail(id, RpcError.Internal(e.message)),
                   result => answer(id, json(result)),
                 )

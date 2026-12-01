@@ -105,6 +105,9 @@ object McpClient:
   ) extends McpSession:
     override def notifications: ZStream[Any, McpError, Message.Notification] = ZStream.fromHub(notes)
 
+    override def openNotifications: ZIO[Scope, Nothing, ZStream[Any, Nothing, Message.Notification]] =
+      notes.subscribe.map(queue => ZStream.fromQueue(queue))
+
     def open(req: ClientRequest): IO[McpError, McpSession.OpenCall] =
       for
         n <- ids.updateAndGet(_ + 1)

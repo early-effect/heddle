@@ -1,7 +1,7 @@
 package heddle.crypto
 
 import java.nio.charset.StandardCharsets
-import zio.Chunk
+import zio.{Chunk, ZIO}
 import zio.durationInt
 import zio.test.*
 
@@ -25,8 +25,18 @@ object CryptoSpec extends ZIOSpecDefault:
           sig <- Rsa.signSha256(key, msg)
           ok  <- Rsa.verifySha256(key.public, msg, sig)
           bad <- Rsa.verifySha256(key.public, utf8("other"), sig)
-        yield assertTrue(ok, !bad, sig.nonEmpty),
-    ).provide(Digest.live, Rsa.live) @@ TestAspect.timeout(10.seconds)
+        yield assertTrue(ok, !bad, sig.nonEmpty)
+      ,
+      test("ES256 is unavailable") {
+        P256Public.from(Chunk.fill(32)(1.toByte), Chunk.fill(32)(2.toByte)) match
+          case Left(_)    => ZIO.succeed(assertTrue(false))
+          case Right(pub) =>
+            P256.verifySha256(pub, Chunk.empty, Chunk.fill(64)(0.toByte)).either.map {
+              case Left(P256Error.Unavailable(_)) => assertTrue(true)
+              case _                              => assertTrue(false)
+            }
+      },
+    ).provide(Digest.live, Rsa.live, P256.live) @@ TestAspect.timeout(10.seconds)
 
   private def utf8(s: String): Chunk[Byte] =
     Chunk.fromArray(s.getBytes(StandardCharsets.UTF_8))
