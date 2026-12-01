@@ -95,12 +95,12 @@ Credentials (id, public COSE key, sign count, user handle) live in [[heddle.oaut
 accepts nothing. A counter may stay at zero. Any other value has to move forward.
 """,
       exampleZIO {
-        val policy    = PasskeyPolicy("example.com", Set("https://example.com"), UserVerification.Preferred)
-        val challenge = "abc"
-        val client    = """{"type":"webauthn.get","challenge":"YWJj","origin":"https://example.com"}"""
-        val auth      = new Array[Byte](37)
+        val policy                = PasskeyPolicy("example.com", Set("https://example.com"), UserVerification.Preferred)
+        val challenge             = "abc"
+        val client                = """{"type":"webauthn.get","challenge":"YWJj","origin":"https://example.com"}"""
+        val auth                  = new Array[Byte](37)
         def b64(raw: Array[Byte]) = Base64.getUrlEncoder.withoutPadding.encodeToString(raw)
-        val assertion = Json.Obj(
+        val assertion             = Json.Obj(
           "credentialId"      -> Json.Str(b64("cred".getBytes(StandardCharsets.UTF_8))),
           "authenticatorData" -> Json.Str(b64(auth)),
           "clientDataJSON"    -> Json.Str(b64(client.getBytes(StandardCharsets.UTF_8))),
