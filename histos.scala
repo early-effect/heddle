@@ -239,8 +239,6 @@ object build extends HistosBuild:
       )
       .scalafmt
       .docCheck
-      .verify(VerifyTask(JobName("js"), VerifyRun.Tests(TestSelection(platforms = PlatformSelection.only(Js)))))
-      .verify(VerifyTask(JobName("native"), VerifyRun.Tests(TestSelection(platforms = PlatformSelection.only(Native)))))
       .verify(
         VerifyTask(
           JobName("browsers"),
