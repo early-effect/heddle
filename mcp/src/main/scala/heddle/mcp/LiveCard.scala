@@ -16,7 +16,7 @@ import zio.{Chunk, Ref, ZIO}
   * `follow` runs the stream to completion in the caller's scope. Fork an unending stream in the server scope.
   *
   * {{{
-  * LiveCard.follow(mcp, "ui://board/bill", body, ticks)(n => s"<p>$n</p>")
+  * LiveCard.follow(mcp, "ui://board/bill", body, ticks)(n => s"<p>\$n</p>")
   * }}}
   */
 object LiveCard:
