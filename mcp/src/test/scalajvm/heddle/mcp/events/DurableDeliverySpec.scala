@@ -217,8 +217,8 @@ object DurableDeliverySpec extends ZIOSpecDefault:
           for
             calls <- Ref.make(Chunk.empty[WebhookCall])
             mode  <- Ref.make(410)
-            _     <- stub[WebhookTransport](_.post(any[WebhookCall])) { (_: WebhookCall) =>
-              mode.get.map(status => DeliveryReply(status, ""))
+            _     <- stub[WebhookTransport](_.post(any[WebhookCall])) { (call: WebhookCall) =>
+              calls.update(_ :+ call) *> mode.get.map(status => DeliveryReply(status, ""))
             }
             _        <- subscribe(None)
             _        <- emit("live", "m1")
