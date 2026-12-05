@@ -244,7 +244,8 @@ final class Mcp[-R] private (
   inline def event[In, Data](inline name: String, description: String = ""): Mcp.EventBuilder[R, In, Data] =
     Mcp.EventBuilder(this, EventName(name), description)
 
-  /** Runs at subscribe and before each webhook delivery. A refusal is `Forbidden`. Poll of an authenticated caller uses
+  /** Runs at subscribe and before each webhook delivery. A refusal on subscribe is `Forbidden`. A refusal before
+    * delivery pauses that registration: it is not removed, and the cursor stays. Poll of an authenticated caller uses
     * it once. The function is a memory read: it runs while the event log is locked.
     */
   def authorize(allow: (Principal, EventName, Json.Obj) => UIO[Boolean]): Mcp[R] =
@@ -264,15 +265,19 @@ final class Mcp[-R] private (
     new Mcp(server, offer, catalogOps, instructions, path, registry.copy(verification = policy))
 
   /** The ring and the subscriptions. Build the layer from the final server: it closes over the declarations and the
-    * allow hook. It does not provide the clock. The app runtime's clock grants each TTL.
+    * allow hook. It does not provide the clock. The app runtime's clock grants each TTL. It reads
+    * `heddle.events.noAcceptedDelivery`. A missing key is the documented default. A non-positive duration fails the
+    * layer.
     *
     * The no-argument layer keeps the subscriptions in memory. Pass a [[heddle.mcp.events.SubscriptionStore]] to load a
     * snapshot when the layer opens and write it back as subscriptions change. `SubscriptionStore.file` is JVM-only.
     */
-  def eventsLayer: ZLayer[Any, Nothing, Events] =
+  def eventsLayer: ZLayer[Any, zio.Config.Error, Events] =
     EventRuntime.layer(registry.decls, registry.policy, registry.verification, registry.allow)
 
-  def eventsLayer(store: ZLayer[Any, StoreError, SubscriptionStore]): ZLayer[Any, StoreError, Events] =
+  def eventsLayer(
+      store: ZLayer[Any, StoreError, SubscriptionStore]
+  ): ZLayer[Any, StoreError | zio.Config.Error, Events] =
     store >>> EventRuntime.stored(registry.decls, registry.policy, registry.verification, registry.allow)
 
   private[mcp] def offered: Offer[R] = offer

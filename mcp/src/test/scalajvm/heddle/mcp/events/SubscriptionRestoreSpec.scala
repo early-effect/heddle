@@ -317,7 +317,7 @@ object SubscriptionRestoreSpec extends ZIOSpecDefault:
           )
       }
     },
-    test("a restored subscription with no last delivery can be renewed, and a fresh one cannot") {
+    test("renew extends a fresh registration and the same registration after a restart") {
       ZIO.scoped {
         for
           dir <- scratch
@@ -327,26 +327,26 @@ object SubscriptionRestoreSpec extends ZIOSpecDefault:
           _   <- run(mcp, path) {
             for
               _      <- subscribe(Url, Secret)
-              _      <- Events.renewHealthy(5.minutes)
+              _      <- Events.renew(5.minutes)
               before <- readSnap(path)
               renewed = before.subscriptions.headOption.map(_.refreshBefore)
             yield renewed
           }
           beforeRenew <- readSnap(path)
-          _           <- run(mcp, path)(Events.renewHealthy(5.minutes))
+          _           <- run(mcp, path)(Events.renew(5.minutes))
           after       <- readSnap(path)
         yield
           val first  = beforeRenew.subscriptions.headOption
           val second = after.subscriptions.headOption
           assertTrue(
             first.exists(_.lastDeliveryAt.isEmpty),
-            first.exists(_.refreshBefore == Start.plusSeconds(60)),
+            first.exists(_.refreshBefore == Start.plus(5.minutes)),
             second.exists(_.refreshBefore == Start.plus(5.minutes)),
             second.exists(_.lastDeliveryAt.isEmpty),
           )
       }
     },
-    test("renewHealthy extends a delivered subscription and lets a failing url expire") {
+    test("renew extends a registration after a failed delivery") {
       ZIO.scoped {
         for
           dir <- scratch
@@ -363,7 +363,7 @@ object SubscriptionRestoreSpec extends ZIOSpecDefault:
               healthy <- subscribe("https://hooks.example/healthy", Secret)
               failing <- subscribe("https://hooks.example/failing", Other)
               _       <- emit("m1")
-              _       <- Events.renewHealthy(30.minutes)
+              _       <- Events.renew(30.minutes)
               granted <- readSnap(path)
               _       <- TestClock.adjust(61.seconds)
               left    <- readSnap(path)
@@ -381,13 +381,11 @@ object SubscriptionRestoreSpec extends ZIOSpecDefault:
           assertTrue(
             healthyRow.exists(_.refreshBefore == Start.plus(30.minutes)),
             healthyRow.exists(_.lastDeliveryAt.isDefined),
-            failingRow.exists(_.refreshBefore == Start.plusSeconds(60)),
+            failingRow.exists(_.refreshBefore == Start.plus(30.minutes)),
             failingRow.exists(_.lastDeliveryAt.isEmpty),
-            failingId.exists(id => !left.subscriptions.exists(_.id == id)),
+            failingId.exists(id => left.subscriptions.exists(_.id == id)),
             healthyId.exists(id => left.subscriptions.exists(_.id == id)),
-            posted.length == 1,
-            posted.headOption.exists(call => call.header("X-MCP-Subscription-Id") == healthyId),
-            posted.headOption.exists(_.body.contains("m2")),
+            posted.exists(call => call.header("X-MCP-Subscription-Id") == healthyId && call.body.contains("m2")),
           )
       }
     },

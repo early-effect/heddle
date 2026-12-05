@@ -471,7 +471,7 @@ headers on that subscription.
 
 The signed POST itself is JVM-only. JS and Native fail the send with `Unavailable`.
 
-`eventsLayer` keeps the ring in memory. Pass `SubscriptionStore.file(path)` when a restart must keep the subscriptions: id, principal, url, name, arguments, `refreshBefore`, the webhook secret, non-empty delivery headers, the last successful delivery time when one exists, and each ring head. Bodies are not stored. The next event sequence is that head plus one. A restored subscription with no last delivery is healthy until a delivery fails, so `Events.renewHealthy` can extend it. A URL whose latest delivery failed is left to expire. The file store is JVM-only. JS and Native fail it with `Unavailable`. Both stores bind each subscription to a scope, its refresh time, and a capacity, and drop it when the scope closes or that time passes. A file drops expired and orphaned rows when it is loaded and when it is written. Secret and header values stay out of `toString` and out of errors.
+`eventsLayer` keeps the journal in memory and reads `heddle.events.noAcceptedDelivery`. A missing key uses 24 hours. Zero, a negative duration, or a value that is not a duration fails the layer. Pass `SubscriptionStore.file(path)` when a restart must keep the registrations and the journal: id, principal, url, name, arguments, `createdAt`, `refreshBefore`, the last accepted cursor, the last error, the next retry, the time an acceptance has been outstanding, the webhook secret, non-empty delivery headers, each ring head, and the retained event bodies. The cursor advances only when the receiver accepts. A failed delivery does not remove the registration and does not stop `Events.renew`. `renew` cannot move `refreshBefore` past `createdAt` plus the policy cap. A client that subscribes again starts that cap over. The registration ends on unsubscribe, when `refreshBefore` passes, or when a delivery stays unaccepted for `noAcceptedDelivery`. After a restart, delivery resumes from the last accepted cursor. If the journal no longer has the next sequence, the next post is a gap naming `from` and `to`, and the cursor moves to `to` only when that gap is accepted. The next subscribe for an existing registration returns `deliveryStatus` with `lastAcceptedCursor`, `lastError`, `nextRetry`, and `expiry`. A delivery failure, a give-up, and an expiry are written to the process log. The file store is JVM-only. JS and Native fail it with `Unavailable`. Both stores bind each subscription to a scope, its refresh time, and a capacity, and drop it when the scope closes or that time passes. A file drops expired and orphaned rows when it is loaded and when it is written. Secret and header values stay out of `toString` and out of errors.
 """,
       exampleValue {
         case class Filter(kind: String) derives Schema, JsonCodec
@@ -494,8 +494,8 @@ The signed POST itself is JVM-only. JS and Native fail the send with `Unavailabl
                 )
               )
               .verificationPolicy(VerificationPolicy.Skip)
-            val memory: ZLayer[Any, Nothing, Events]     = configured.eventsLayer
-            val durable: ZLayer[Any, StoreError, Events] =
+            val memory: ZLayer[Any, Config.Error, Events]               = configured.eventsLayer
+            val durable: ZLayer[Any, StoreError | Config.Error, Events] =
               configured.eventsLayer(SubscriptionStore.file("subscriptions.json"))
             (memory, durable) match
               case (_: ZLayer[?, ?, ?], _: ZLayer[?, ?, ?]) => true

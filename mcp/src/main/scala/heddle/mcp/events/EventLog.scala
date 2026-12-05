@@ -21,8 +21,11 @@ private[events] object EventLog:
 
   enum FlightKind:
     case Occurrence(seq: Long)
-    case Gap
-    case Terminated
+    case Gap(end: Long)
+
+  enum Notice:
+    case Failed(id: String, name: String, cursor: Long, reason: String)
+    case GaveUp(id: String, name: String, cursor: Long, reason: String)
 
   final case class Flight(
       webhookId: String,
@@ -45,17 +48,18 @@ private[events] object EventLog:
       name: String,
       arguments: Json.Obj,
       argsKey: String,
+      createdAt: Instant,
       until: Instant,
       watermark: Long,
       gap: Boolean,
-      active: Boolean,
       failures: Int,
       lastDeliveryAt: Option[Instant],
       lastError: Option[String],
       failedSince: Option[Instant],
+      nextRetry: Option[Instant],
+      pendingSince: Option[Instant],
       inflight: Option[Flight],
       ephemeral: Boolean,
-      assumedHealthy: Boolean,
   )
 
   final case class Pending(
@@ -67,6 +71,7 @@ private[events] object EventLog:
       name: String,
       arguments: Json.Obj,
       argsKey: String,
+      createdAt: Instant,
       until: Instant,
       watermark: Long,
       truncated: Boolean,
@@ -103,11 +108,26 @@ private[events] object EventLog:
     case Again(reason: String)
     case Drop
 
-  def housekeep(state: LogState, decls: Chunk[ErasedEvent[?, ?]], now: Instant): LogState =
-    val live = state.subs.filter(_.until.isAfter(now)).map(dropGrace(_, now))
+  def housekeep(
+      state: LogState,
+      decls: Chunk[ErasedEvent[?, ?]],
+      now: Instant,
+      policy: TtlPolicy,
+      silence: Duration,
+  ): LogState =
+    val live = state.subs.filter(sub => expiryReason(sub, now, policy, silence).isEmpty).map(dropGrace(_, now))
     decls.foldLeft(state.copy(subs = live)) { (acc, event) =>
       trimOne(acc, event, now)
     }
+
+  /** Why a registration ended, when it did not unsubscribe. `None` means it is still live. */
+  def expiryReason(sub: Sub, now: Instant, policy: TtlPolicy, silence: Duration): Option[String] =
+    val capAt = plusMillis(sub.createdAt, millis(policy.cap))
+    if !sub.until.isAfter(now) then if !sub.until.isBefore(capAt) then Some("cap") else Some("lease")
+    else
+      sub.pendingSince match
+        case Some(since) if !now.isBefore(plusMillis(since, millis(silence))) => Some("no accepted delivery")
+        case _                                                                => None
 
   def snapshot(state: LogState): EventSnapshot =
     EventSnapshot(
@@ -122,6 +142,11 @@ private[events] object EventLog:
           sub.secret,
           sub.delivery,
           sub.lastDeliveryAt,
+          Some(sub.createdAt),
+          sub.watermark,
+          sub.lastError,
+          sub.nextRetry,
+          sub.pendingSince,
         )
       },
       state.series.toVector
@@ -129,10 +154,15 @@ private[events] object EventLog:
           case (name, series) if name.nonEmpty && series.head > 0L => RingHead(name, series.head)
         }
         .sortBy(_.name),
+      state.series.toVector
+        .flatMap { (name, series) =>
+          series.events.map(hit => StoredEvent(name, hit.seq, hit.eventId, hit.at, hit.data))
+        }
+        .sortBy(event => (event.name, event.seq)),
     )
 
-  /** Rebuild the log from a snapshot. A row with no `lastDeliveryAt` is healthy until a delivery fails. The ring is
-    * empty and the watermark is the saved head, so the next publish is `head + 1` and no gap is invented.
+  /** Rebuild the log from a snapshot. The cursor is the last accepted sequence. A cursor behind the oldest retained
+    * body is a gap, and the cursor stays put until that gap is accepted.
     */
   def restore(
       decls: Chunk[ErasedEvent[?, ?]],
@@ -143,58 +173,66 @@ private[events] object EventLog:
       if head.name.isEmpty || head.head < 0L then acc
       else acc.updated(head.name, acc.get(head.name).fold(head.head)(prev => math.max(prev, head.head)))
     }
-    accept(snapshot.subscriptions, decls, heads, now, Vector.empty).map { subs =>
+    val series = seriesFrom(heads, snapshot.journal)
+    accept(snapshot.subscriptions, decls, series, now, Vector.empty).map { subs =>
       val verified = subs.map(sub => verifiedKey(sub.principal, sub.url)).toSet
-      val series   = heads.map((name, head) => name -> Series(head, Vector.empty))
-      LogState(series, subs, verified, Map.empty)
+      LogState(series, subs.map(markGap(_, series)), verified, Map.empty)
     }
 
-  /** Move `until` out to `now + by` for a subscription whose last delivery succeeded, or that was restored with no
-    * recorded failure. A non-positive `by` does nothing. An earlier grant is not shortened.
+  /** Move `until` out to `now + by` for every live registration. A non-positive `by` does nothing. An earlier grant is
+    * not shortened, and the grant does not pass `createdAt` plus the cap.
     */
-  def renewHealthy(state: LogState, decls: Chunk[ErasedEvent[?, ?]], by: Duration, now: Instant): LogState =
+  def renew(
+      state: LogState,
+      decls: Chunk[ErasedEvent[?, ?]],
+      by: Duration,
+      now: Instant,
+      policy: TtlPolicy,
+      silence: Duration,
+  ): LogState =
     Try(by.toMillis).toOption.filter(_ > 0L) match
       case None     => state
       case Some(ms) =>
-        val kept     = housekeep(state, decls, now)
-        val horizon  = now.plusMillis(ms)
+        val kept     = housekeep(state, decls, now, policy, silence)
+        val horizon  = plusMillis(now, ms)
+        val capMs    = millis(policy.cap)
         val extended = kept.subs.map { sub =>
-          if renewable(sub) && sub.until.isBefore(horizon) then sub.copy(until = horizon) else sub
+          val ceiling  = plusMillis(sub.createdAt, capMs)
+          val proposed = if horizon.isBefore(ceiling) then horizon else ceiling
+          if sub.until.isBefore(proposed) then sub.copy(until = proposed) else sub
         }
         kept.copy(subs = extended)
-
-  private def renewable(sub: Sub): Boolean =
-    sub.active && sub.failures == 0 && sub.lastError.isEmpty && (sub.lastDeliveryAt.isDefined || sub.assumedHealthy)
 
   private def accept(
       rest: Vector[StoredSubscription],
       decls: Chunk[ErasedEvent[?, ?]],
-      heads: Map[String, Long],
+      series: Map[String, Series],
       now: Instant,
       acc: Vector[Sub],
   ): Either[StoreError, Vector[Sub]] =
     rest.headOption match
       case None                                               => Right(acc)
       case Some(stored) if !stored.refreshBefore.isAfter(now) =>
-        accept(rest.drop(1), decls, heads, now, acc)
+        accept(rest.drop(1), decls, series, now, acc)
       case Some(stored) =>
         acc.find(_.id == stored.id) match
           case Some(prior) if stored.refreshBefore.isBefore(prior.until) =>
-            accept(rest.drop(1), decls, heads, now, acc)
+            accept(rest.drop(1), decls, series, now, acc)
           case Some(_) =>
-            materialize(stored, decls, heads).flatMap { sub =>
+            materialize(stored, decls, series, now).flatMap { sub =>
               val replaced = acc.map(item => if item.id == sub.id then sub else item)
-              accept(rest.drop(1), decls, heads, now, replaced)
+              accept(rest.drop(1), decls, series, now, replaced)
             }
           case None =>
-            materialize(stored, decls, heads).flatMap { sub =>
-              accept(rest.drop(1), decls, heads, now, acc :+ sub)
+            materialize(stored, decls, series, now).flatMap { sub =>
+              accept(rest.drop(1), decls, series, now, acc :+ sub)
             }
 
   private def materialize(
       stored: StoredSubscription,
       decls: Chunk[ErasedEvent[?, ?]],
-      heads: Map[String, Long],
+      series: Map[String, Series],
+      now: Instant,
   ): Either[StoreError, Sub] =
     if stored.secret.length < 24 || stored.secret.length > 64 then Left(StoreError.Restore("secret"))
     else
@@ -210,6 +248,8 @@ private[events] object EventLog:
                   val host = url.host
                   if host.isEmpty then Left(StoreError.Restore("url"))
                   else
+                    val ring   = series.getOrElse(stored.name, Series(0L, Vector.empty))
+                    val cursor = math.min(math.max(stored.cursor, 0L), ring.head)
                     Right(
                       Sub(
                         stored.id,
@@ -222,17 +262,18 @@ private[events] object EventLog:
                         stored.name,
                         stored.arguments,
                         CanonicalJson(stored.arguments),
+                        stored.createdAt.getOrElse(now),
                         stored.refreshBefore,
-                        heads.getOrElse(stored.name, 0L),
+                        cursor,
                         gap = false,
-                        active = true,
                         failures = 0,
                         lastDeliveryAt = stored.lastDeliveryAt,
-                        lastError = None,
+                        lastError = stored.lastError,
                         failedSince = None,
+                        nextRetry = stored.nextRetry,
+                        pendingSince = stored.pendingSince,
                         inflight = None,
                         ephemeral = event.replay == Replay.Ephemeral,
-                        assumedHealthy = stored.lastDeliveryAt.isEmpty,
                       )
                     )
 
@@ -242,8 +283,10 @@ private[events] object EventLog:
       request: ClientRequest.SubscribeEvents,
       who: Option[Principal],
       now: Instant,
+      policy: TtlPolicy,
+      silence: Duration,
   ): (LogState, Prelude) =
-    val kept = housekeep(state, decls, now)
+    val kept = housekeep(state, decls, now, policy, silence)
     lookup(decls, request.name, request.arguments) match
       case Left(error)  => (kept, Prelude.Stop(error))
       case Right(event) =>
@@ -268,7 +311,7 @@ private[events] object EventLog:
         case Left(error)          => (state, SubscribeStep.Failed(error))
         case Right((url, secret)) =>
           val argsKey = CanonicalJson(request.arguments)
-          val until   = now.plusMillis(grantMillis(request.ttl, policy))
+          val until   = plusMillis(now, grantMillis(request.ttl, policy))
           findKey(state, principal.value, url.value, event.name.value, argsKey) match
             case Some(existing) =>
               val next = refresh(state, existing, secret.bytes, request.headers, until, now, policy)
@@ -286,6 +329,7 @@ private[events] object EventLog:
                 event.name.value,
                 request.arguments,
                 argsKey,
+                now,
                 until,
                 located.watermark,
                 located.truncated,
@@ -326,8 +370,10 @@ private[events] object EventLog:
       principal: Principal,
       request: ClientRequest.UnsubscribeEvents,
       now: Instant,
+      policy: TtlPolicy,
+      silence: Duration,
   ): (LogState, Either[RpcError, Json.Obj]) =
-    val kept = housekeep(state, decls, now)
+    val kept = housekeep(state, decls, now, policy, silence)
     lookup(decls, request.name, request.arguments) match
       case Left(error) => (kept, Left(error))
       case Right(_)    =>
@@ -346,8 +392,10 @@ private[events] object EventLog:
       event: ErasedEvent[?, ?],
       request: ClientRequest.PollEvents,
       now: Instant,
+      policy: TtlPolicy,
+      silence: Duration,
   ): (LogState, Either[RpcError, Json.Obj]) =
-    val kept = housekeep(state, decls, now)
+    val kept = housekeep(state, decls, now, policy, silence)
     if !event.supports(Delivery.Poll) then (kept, Left(unsupported("poll")))
     else
       val body =
@@ -383,13 +431,15 @@ private[events] object EventLog:
       data: Json,
       at: Instant,
       now: Instant,
+      policy: TtlPolicy,
+      silence: Duration,
   ): Either[EmitError, LogState] =
     decls.find(_.name == name) match
       case None        => Left(EmitError.Unknown(name))
       case Some(event) =>
         if !event.payload(data) then Left(EmitError.Undecodable(name))
         else
-          val kept   = housekeep(state, decls, now)
+          val kept   = housekeep(state, decls, now, policy, silence)
           val series = seriesOf(kept, name.value)
           val seq    = series.head + 1
           val next   = Series(seq, series.events :+ Occurred(seq, eventId.value, at, data))
@@ -403,54 +453,33 @@ private[events] object EventLog:
       token: String,
       now: Instant,
       allowed: Boolean,
-  ): (LogState, Option[Sending]) =
+  ): (LogState, Option[Sending], Chunk[Notice]) =
     state.subs.find(_.id == subId) match
-      case None                     => (state, None)
-      case Some(sub) if !sub.active => (state, None)
-      case Some(sub)                =>
+      case None      => (state, None, Chunk.empty)
+      case Some(sub) =>
         sub.inflight match
-          case Some(flight) if flight.busy                     => (state, None)
-          case Some(flight) if flight.next.isAfter(now)        => (state, None)
+          case Some(flight) if flight.busy => (state, None, Chunk.empty)
+          case Some(_) if !allowed         =>
+            val paused = pause(sub, now)
+            (applySub(state, paused), None, Chunk.empty)
+          case Some(flight) if flight.next.isAfter(now)        => (state, None, Chunk.empty)
           case Some(flight) if abandonDue(flight, policy, now) =>
-            flight.kind match
-              case FlightKind.Terminated => (state.copy(subs = state.subs.filterNot(_.id == subId)), None)
-              case _                     =>
-                claim(
-                  applySub(state, failFlight(sub, flight, now, policy, sub.lastError, count = true)),
-                  policy,
-                  decls,
-                  subId,
-                  token,
-                  now,
-                  allowed,
-                )
-          case Some(flight) if !allowed && flight.kind != FlightKind.Terminated =>
-            val replaced = terminate(sub, token, now)
-            (applySub(state, replaced), sendOf(replaced, now))
+            val reason                = sub.lastError.getOrElse("attempts")
+            val failed                = giveUp(sub, flight, now, Some(reason))
+            val note                  = Notice.GaveUp(sub.id, sub.name, sub.watermark, reason)
+            val (next, sending, more) =
+              claim(applySub(state, failed), policy, decls, subId, token, now, allowed)
+            (next, sending, note +: more)
           case Some(flight) =>
             val retried = flight.copy(attempts = flight.attempts + 1, busy = true)
             val next    = sub.copy(inflight = Some(retried))
-            (applySub(state, next), sendOf(next, now))
-          case None if !allowed =>
-            val replaced = terminate(sub, token, now)
-            (applySub(state, replaced), sendOf(replaced, now))
-          case None if sub.gap && !sub.ephemeral =>
-            val opened = openFlight(sub, gapFlight(sub, token, now), now)
-            (applySub(state, opened), sendOf(opened, now))
-          case None =>
-            decls.find(_.name.value == sub.name) match
-              case None        => (state, None)
-              case Some(event) =>
-                val series          = seriesOf(state, sub.name)
-                val rest            = series.events.filter(_.seq > sub.watermark)
-                val (skipped, tail) = spanMismatch(rest, event, sub.arguments)
-                val advanced        = skipped.lastOption.map(_.seq).getOrElse(sub.watermark)
-                val moved           = sub.copy(watermark = advanced)
-                tail.headOption match
-                  case None      => (applySub(state, moved), None)
-                  case Some(hit) =>
-                    val opened = openFlight(moved, occurrenceFlight(moved, hit, token, now), now)
-                    (applySub(state, opened), sendOf(opened, now))
+            (applySub(state, next), sendOf(next, now), Chunk.empty)
+          case None if sub.nextRetry.exists(_.isAfter(now)) => (state, None, Chunk.empty)
+          case None if !allowed                             =>
+            val paused = pause(sub, now)
+            (applySub(state, paused), None, Chunk.empty)
+          case None if sub.gap && !sub.ephemeral => openGap(state, sub, token, now)
+          case None                              => openNext(state, decls, sub, token, now)
 
   def settle(
       state: LogState,
@@ -459,49 +488,70 @@ private[events] object EventLog:
       webhookId: String,
       outcome: Outcome,
       now: Instant,
-  ): LogState =
+  ): (LogState, Chunk[Notice]) =
     state.subs.find(_.id == subId) match
-      case None      => state
+      case None      => (state, Chunk.empty)
       case Some(sub) =>
         sub.inflight match
-          case Some(flight) if flight.webhookId == webhookId && flight.kind == FlightKind.Terminated =>
-            state.copy(subs = state.subs.filterNot(_.id == subId))
           case Some(flight) if flight.webhookId == webhookId =>
             outcome match
-              case Outcome.Ack(_) =>
-                flight.kind match
-                  case FlightKind.Gap =>
-                    applySub(
-                      state,
-                      sub.copy(
-                        inflight = None,
-                        gap = false,
-                        failures = 0,
-                        lastError = None,
-                        failedSince = None,
-                        lastDeliveryAt = Some(now),
-                      ),
-                    )
-                  case FlightKind.Occurrence(seq) =>
-                    applySub(
-                      state,
-                      sub.copy(
-                        inflight = None,
-                        watermark = seq,
-                        failures = 0,
-                        lastError = None,
-                        failedSince = None,
-                        lastDeliveryAt = Some(now),
-                      ),
-                    )
-                  case FlightKind.Terminated => state
+              case Outcome.Ack(_)         => (applySub(state, acceptFlight(sub, flight, now)), Chunk.empty)
               case Outcome.GiveUp(status) =>
-                applySub(state, failFlight(sub, flight, now, policy, Some(httpCategory(status)), count = false))
+                val reason = httpCategory(status)
+                noted(
+                  state,
+                  giveUp(sub, flight, now, Some(reason)),
+                  Notice.GaveUp(sub.id, sub.name, sub.watermark, reason),
+                )
+              case Outcome.Again(reason) if abandonDue(flight, policy, now) =>
+                noted(
+                  state,
+                  giveUp(sub, flight, now, Some(reason)),
+                  Notice.GaveUp(sub.id, sub.name, sub.watermark, reason),
+                )
               case Outcome.Again(reason) =>
-                applySub(state, retry(sub, flight, now, policy, reason))
+                noted(state, retry(sub, flight, now, reason), Notice.Failed(sub.id, sub.name, sub.watermark, reason))
               case Outcome.Drop =>
-                applySub(state, failFlight(sub, flight, now, policy, None, count = true))
-          case _ => state
+                noted(
+                  state,
+                  giveUp(sub, flight, now, Some("rejected")),
+                  Notice.GaveUp(sub.id, sub.name, sub.watermark, "rejected"),
+                )
+          case _ => (state, Chunk.empty)
+
+  private def noted(state: LogState, sub: Sub, notice: Notice): (LogState, Chunk[Notice]) =
+    (applySub(state, sub), Chunk(notice))
+
+  private def openGap(
+      state: LogState,
+      sub: Sub,
+      token: String,
+      now: Instant,
+  ): (LogState, Option[Sending], Chunk[Notice]) =
+    gapRange(sub, seriesOf(state, sub.name)) match
+      case None =>
+        (applySub(state, sub.copy(gap = false)), None, Chunk.empty)
+      case Some((from, to)) =>
+        val opened = openFlight(sub, gapFlight(sub, from, to, token, now), now)
+        (applySub(state, opened), sendOf(opened, now), Chunk.empty)
+
+  private def openNext(
+      state: LogState,
+      decls: Chunk[ErasedEvent[?, ?]],
+      sub: Sub,
+      token: String,
+      now: Instant,
+  ): (LogState, Option[Sending], Chunk[Notice]) =
+    decls.find(_.name.value == sub.name) match
+      case None        => (state, None, Chunk.empty)
+      case Some(event) =>
+        val rest      = seriesOf(state, sub.name).events.filter(_.seq > sub.watermark)
+        val (_, tail) = spanMismatch(rest, event, sub.arguments)
+        tail.headOption match
+          case None      => (state, None, Chunk.empty)
+          case Some(hit) =>
+            val opened = openFlight(sub, occurrenceFlight(sub, hit, token, now), now)
+            (applySub(state, opened), sendOf(opened, now), Chunk.empty)
 
   def clearBusy(state: LogState, subId: String, webhookId: String): LogState =
     state.subs.find(_.id == subId) match
@@ -544,7 +594,7 @@ private[events] object EventLog:
       case DeliveryFault.Tls               => RpcError.CallbackEndpointError(CallbackFailure.TlsError)
       case DeliveryFault.Unavailable       => RpcError.Internal("webhook transport is unavailable")
 
-  def subscribeResult(sub: Sub, truncated: Boolean, refreshed: Boolean): Json.Obj =
+  def subscribeResult(sub: Sub, truncated: Boolean, refreshed: Boolean, silence: Duration): Json.Obj =
     val cursor = if sub.ephemeral then Json.Null else Json.Str(sub.watermark.toString)
     val base   = Chunk(
       "id"            -> Json.Str(sub.id),
@@ -552,7 +602,7 @@ private[events] object EventLog:
       "cursor"        -> cursor,
       "truncated"     -> Json.Bool(truncated),
     )
-    val status = if refreshed then Chunk("deliveryStatus" -> deliveryStatus(sub)) else Chunk.empty
+    val status = if refreshed then Chunk("deliveryStatus" -> deliveryStatus(sub, silence)) else Chunk.empty
     Json.Obj(base ++ status)
 
   def subOf(state: LogState, id: String): Option[Sub] = state.subs.find(_.id == id)
@@ -593,10 +643,11 @@ private[events] object EventLog:
       secret = secret,
       delivery = delivery,
       previous = Some((sub.secret, grace)),
+      createdAt = now,
       until = until,
-      active = true,
       failures = 0,
       failedSince = None,
+      nextRetry = None,
     )
     applySub(state, next)
 
@@ -613,17 +664,18 @@ private[events] object EventLog:
       pending.name,
       pending.arguments,
       pending.argsKey,
+      pending.createdAt,
       pending.until,
       pending.watermark,
       gap = false,
-      active = true,
       failures = 0,
       lastDeliveryAt = None,
       lastError = None,
       failedSince = None,
+      nextRetry = None,
+      pendingSince = None,
       inflight = None,
       ephemeral = pending.ephemeral,
-      assumedHealthy = false,
     )
     (state.copy(subs = state.subs :+ sub), id)
 
@@ -734,16 +786,14 @@ private[events] object EventLog:
                 if gone then sub.copy(inflight = None) else sub
               case _ => sub
           case None => sub
-        oldest match
-          case Some(o) if o > cleared.watermark + 1 =>
-            event.replay match
-              case Replay.Ephemeral    => cleared.copy(watermark = o - 1, gap = false)
-              case Replay.Window(_, _) => cleared.copy(watermark = o - 1, gap = true)
-          case None if series.head > cleared.watermark =>
-            event.replay match
-              case Replay.Ephemeral    => cleared.copy(watermark = series.head, gap = false)
-              case Replay.Window(_, _) => cleared.copy(watermark = series.head, gap = true)
-          case _ => cleared
+        event.replay match
+          case Replay.Ephemeral =>
+            oldest match
+              case Some(o) if o > cleared.watermark + 1    => cleared.copy(watermark = o - 1, gap = false)
+              case None if series.head > cleared.watermark => cleared.copy(watermark = series.head, gap = false)
+              case _                                       => cleared
+          case Replay.Window(_, _) =>
+            if gapRange(cleared, series).isDefined then cleared.copy(gap = true) else cleared.copy(gap = false)
     }
     state.copy(series = state.series.updated(name, series), subs = subs)
 
@@ -780,15 +830,17 @@ private[events] object EventLog:
       .toJson
     Flight(s"msg_$token", body, FlightKind.Occurrence(hit.seq), 1, now, now, busy = true)
 
-  private def gapFlight(sub: Sub, token: String, now: Instant): Flight =
+  private def gapFlight(sub: Sub, from: Long, to: Long, token: String, now: Instant): Flight =
     val cursor = if sub.ephemeral then Json.Null else Json.Str(sub.watermark.toString)
-    val body   = Json.Obj("type" -> Json.Str("gap"), "cursor" -> cursor).toJson
-    Flight(s"msg_gap_$token", body, FlightKind.Gap, 1, now, now, busy = true)
-
-  private def terminate(sub: Sub, token: String, now: Instant): Sub =
-    val body   = Json.Obj("type" -> Json.Str("terminated"), "error" -> RpcError.Forbidden(None).json).toJson
-    val flight = Flight(s"msg_terminated_$token", body, FlightKind.Terminated, 1, now, now, busy = true)
-    sub.copy(inflight = Some(flight))
+    val body   = Json
+      .Obj(
+        "type"   -> Json.Str("gap"),
+        "from"   -> Json.Str(from.toString),
+        "to"     -> Json.Str(to.toString),
+        "cursor" -> cursor,
+      )
+      .toJson
+    Flight(s"msg_gap_$token", body, FlightKind.Gap(to), 1, now, now, busy = true)
 
   private def sendOf(sub: Sub, now: Instant): Option[Sending] =
     sub.inflight.filter(_.busy).map { flight =>
@@ -819,43 +871,50 @@ private[events] object EventLog:
     ) ++ Chunk.fromIterable(subId.map(id => "X-MCP-Subscription-Id" -> id))
     WebhookCall(url, headers, body, delivery)
 
-  private def retry(sub: Sub, flight: Flight, now: Instant, policy: TtlPolicy, reason: String): Sub =
-    if abandonDue(flight, policy, now) then failFlight(sub, flight, now, policy, Some(reason), count = true)
+  private def acceptFlight(sub: Sub, flight: Flight, now: Instant): Sub =
+    val moved = flight.kind match
+      case FlightKind.Gap(end)        => sub.copy(watermark = end, gap = false)
+      case FlightKind.Occurrence(seq) => sub.copy(watermark = seq)
+    moved.copy(
+      inflight = None,
+      failures = 0,
+      lastError = None,
+      failedSince = None,
+      lastDeliveryAt = Some(now),
+      nextRetry = None,
+      pendingSince = None,
+    )
+
+  private def retry(sub: Sub, flight: Flight, now: Instant, reason: String): Sub =
+    sub.copy(
+      inflight = Some(flight.copy(busy = false, next = plusMillis(now, backoffMillis(flight.attempts)))),
+      lastError = Some(reason),
+      failedSince = sub.failedSince.orElse(Some(now)),
+      pendingSince = sub.pendingSince.orElse(Some(now)),
+    )
+
+  private def giveUp(sub: Sub, flight: Flight, now: Instant, category: Option[String]): Sub =
+    val keepGap = flight.kind match
+      case FlightKind.Gap(_) => true
+      case _                 => sub.gap
+    sub.copy(
+      inflight = None,
+      gap = keepGap,
+      lastError = category.orElse(sub.lastError),
+      nextRetry = Some(plusMillis(now, backoffMillis(math.max(flight.attempts, 1)))),
+      pendingSince = sub.pendingSince.orElse(Some(now)),
+      failedSince = sub.failedSince.orElse(Some(now)),
+      failures = sub.failures + 1,
+    )
+
+  private def pause(sub: Sub, now: Instant): Sub =
+    val waiting = sub.nextRetry.exists(_.isAfter(now))
+    if waiting then sub.copy(inflight = None)
     else
       sub.copy(
-        inflight = Some(flight.copy(busy = false, next = now.plusMillis(backoffMillis(flight.attempts)))),
-        lastError = Some(reason),
-        failedSince = sub.failedSince.orElse(Some(now)),
-      )
-
-  private def failFlight(
-      sub: Sub,
-      flight: Flight,
-      now: Instant,
-      policy: TtlPolicy,
-      category: Option[String],
-      count: Boolean,
-  ): Sub =
-    flight.kind match
-      case FlightKind.Terminated => sub.copy(inflight = None, active = false)
-      case FlightKind.Gap        =>
-        counted(sub.copy(inflight = None, gap = false, lastError = category.orElse(sub.lastError)), now, policy, count)
-      case FlightKind.Occurrence(seq) =>
-        counted(
-          sub.copy(inflight = None, watermark = seq, lastError = category.orElse(sub.lastError)),
-          now,
-          policy,
-          count,
-        )
-
-  private def counted(sub: Sub, now: Instant, policy: TtlPolicy, count: Boolean): Sub =
-    if !count then sub
-    else
-      val failures = sub.failures + 1
-      sub.copy(
-        failures = failures,
-        failedSince = sub.failedSince.orElse(Some(now)),
-        active = sub.active && failures < policy.suspendAfter,
+        inflight = None,
+        nextRetry = Some(plusMillis(now, backoffMillis(math.max(sub.failures, 1)))),
+        pendingSince = sub.pendingSince.orElse(Some(now)),
       )
 
   private def abandonDue(flight: Flight, policy: TtlPolicy, now: Instant): Boolean =
@@ -871,13 +930,50 @@ private[events] object EventLog:
   private def dropGrace(sub: Sub, now: Instant): Sub =
     sub.copy(previous = sub.previous.filter((_, until) => until.isAfter(now)))
 
-  private def deliveryStatus(sub: Sub): Json.Obj =
+  private def deliveryStatus(sub: Sub, silence: Duration): Json.Obj =
+    val silenceAt = sub.pendingSince.map(since => plusMillis(since, millis(silence)))
+    val expiry    = silenceAt.filter(_.isBefore(sub.until)).getOrElse(sub.until)
+    val retry     = sub.nextRetry.orElse(sub.inflight.filter(!_.busy).map(_.next))
+    val cursor    = if sub.ephemeral then Json.Null else Json.Str(sub.watermark.toString)
     Json.Obj(
-      Chunk("active" -> Json.Bool(sub.active)) ++
-        Chunk.fromIterable(sub.lastDeliveryAt.map(at => "lastDeliveryAt" -> Json.Str(at.toString))) ++
+      Chunk(
+        "lastAcceptedCursor" -> cursor,
+        "expiry"             -> Json.Str(expiry.toString),
+      ) ++
         Chunk.fromIterable(sub.lastError.map(reason => "lastError" -> Json.Str(reason))) ++
-        Chunk.fromIterable(sub.failedSince.map(at => "failedSince" -> Json.Str(at.toString)))
+        Chunk.fromIterable(retry.map(at => "nextRetry" -> Json.Str(at.toString)))
     )
+
+  private def seriesFrom(heads: Map[String, Long], journal: Vector[StoredEvent]): Map[String, Series] =
+    val names = heads.keySet ++ journal.map(_.name).filter(_.nonEmpty)
+    names.map { name =>
+      val rows   = journal.filter(event => event.name == name && event.seq > 0L && event.eventId.nonEmpty).sortBy(_.seq)
+      val unique = rows.foldLeft(Vector.empty[StoredEvent]) { (acc, row) =>
+        acc.lastOption match
+          case Some(prev) if prev.seq == row.seq => acc.dropRight(1) :+ row
+          case _                                 => acc :+ row
+      }
+      val events = unique.map(row => Occurred(row.seq, row.eventId, row.at, row.data))
+      val head   = math.max(heads.getOrElse(name, 0L), events.lastOption.fold(0L)(_.seq))
+      name -> Series(head, events)
+    }.toMap
+
+  private def markGap(sub: Sub, series: Map[String, Series]): Sub =
+    if sub.ephemeral then sub
+    else
+      val ring = series.getOrElse(sub.name, Series(0L, Vector.empty))
+      if gapRange(sub, ring).isDefined then sub.copy(gap = true) else sub
+
+  private def gapRange(sub: Sub, series: Series): Option[(Long, Long)] =
+    val from = sub.watermark + 1L
+    val to   = series.events.headOption match
+      case Some(oldest) if oldest.seq > from => Some(oldest.seq - 1L)
+      case None if series.head >= from       => Some(series.head)
+      case _                                 => None
+    to.filter(end => end >= from).map(end => (from, end))
+
+  private def plusMillis(at: Instant, ms: Long): Instant =
+    Try(at.plusMillis(ms)).getOrElse(at)
 
   private def seriesOf(state: LogState, name: String): Series =
     state.series.getOrElse(name, Series(0L, Vector.empty))

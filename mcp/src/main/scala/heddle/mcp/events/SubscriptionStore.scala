@@ -4,7 +4,8 @@ import zio.{Clock, Duration, IO, Ref, Scope, Semaphore, UIO, ULayer, ZIO, ZLayer
 
 import java.time.Instant
 
-/** Durable subscriptions and ring heads. The default layer is memory. A file layer is opt-in and JVM-only.
+/** Durable subscriptions, ring heads, and the retained event journal. The default layer is memory. A file layer is
+  * opt-in and JVM-only.
   *
   * Each retained subscription is tied to the current scope and to its `refreshBefore`. The entry is dropped when that
   * scope closes, unless `markKept` ran, and when the refresh time passes. Capacity is the most live rows the store will
@@ -106,18 +107,8 @@ object SubscriptionStore:
           current.subscriptions.find(_.id == id) match
             case None        => ZIO.unit
             case Some(found) =>
-              val updated = StoredSubscription.trusted(
-                found.id,
-                found.principal,
-                found.url,
-                found.name,
-                found.arguments,
-                refreshBefore,
-                found.secret,
-                found.headers,
-                found.lastDeliveryAt,
-              )
-              val next = current.copy(subscriptions = current.subscriptions.map { item =>
+              val updated = found.withRefresh(refreshBefore)
+              val next    = current.copy(subscriptions = current.subscriptions.map { item =>
                 if item.id == id then updated else item
               })
               write(next, evict = false)

@@ -124,7 +124,8 @@ enum WebhookSecretError:
   *
   * `floor`, `default`, and `cap` are the server's TTL. A requested `ttlMs` below the floor is raised, an omitted
   * `ttlMs` uses `default`, and a longer one, including `null`, is the cap. A grant ends at its refresh time.
-  * `renewHealthy` moves that time only after a delivery succeeds, or after a restore that recorded no failure.
+  * `Events.renew` moves that time for every registration. A delivery failure does not stop it, and the time never
+  * passes `createdAt` plus `cap`.
   */
 final case class TtlPolicy(
     default: Duration,
@@ -132,7 +133,6 @@ final case class TtlPolicy(
     floor: Duration,
     maxSubscriptions: Int,
     maxAttempts: Int,
-    suspendAfter: Int,
     secretGrace: Duration,
     retryWindow: Duration,
     challengeLimit: Int,
@@ -147,7 +147,6 @@ object TtlPolicy:
       floor = Duration.fromMillis(60L * 1000L),
       maxSubscriptions = 256,
       maxAttempts = 5,
-      suspendAfter = 5,
       secretGrace = Duration.fromMillis(5L * 60L * 1000L),
       retryWindow = Duration.fromMillis(15L * 60L * 1000L),
       challengeLimit = 8,
@@ -165,7 +164,6 @@ object TtlPolicy:
       floor = floor,
       maxSubscriptions = math.max(policy.maxSubscriptions, 1),
       maxAttempts = math.max(policy.maxAttempts, 1),
-      suspendAfter = math.max(policy.suspendAfter, 1),
       secretGrace = atLeast(policy.secretGrace, 1),
       retryWindow = atLeast(policy.retryWindow, 1),
       challengeLimit = math.max(policy.challengeLimit, 1),
@@ -198,6 +196,32 @@ end VerificationPolicy
 
 object VerificationPolicy:
   val default: VerificationPolicy = Required
+
+/** How long a registration may keep an outstanding delivery that the receiver has not accepted.
+  *
+  * The layer reads [[descriptor]]. A missing key is [[Default]]. Zero, a negative duration, or a value that is not a
+  * duration fails the layer: an unreadable window does not fall open.
+  */
+opaque type NoAcceptedDelivery = Duration
+
+object NoAcceptedDelivery:
+  val Default: Duration = Duration.fromMillis(24L * 60L * 60L * 1000L)
+
+  val descriptor: zio.Config[NoAcceptedDelivery] =
+    zio.Config
+      .duration("noAcceptedDelivery")
+      .nested("heddle", "events")
+      .withDefault(Default)
+      .mapOrFail { window =>
+        if window.toMillis > 0L then Right(window)
+        else
+          Left(
+            zio.Config.Error.InvalidData(message = "heddle.events.noAcceptedDelivery must be positive")
+          )
+      }
+
+  extension (window: NoAcceptedDelivery) def duration: Duration = window
+end NoAcceptedDelivery
 
 /** Why `Events.publish` refused. Not an exception: the event never entered the ring. */
 enum EmitError:
