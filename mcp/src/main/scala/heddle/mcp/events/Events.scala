@@ -29,10 +29,10 @@ trait Events:
   ): ZIO[WebhookTransport, EmitError, Unit]
   def maintain: URIO[WebhookTransport, Unit]
 
-  /** Extend `refreshBefore` for subscriptions whose latest delivery succeeded, and for subscriptions restored with no
-    * recorded failure. A URL that has failed since it was armed is left to expire.
+  /** Move `refreshBefore` out to `now + by` for every live registration. A delivery failure does not skip one. The time
+    * is not shortened, and it does not pass `createdAt` plus the policy cap. A non-positive `by` does nothing.
     */
-  def renewHealthy(by: Duration): IO[StoreError, Unit]
+  def renew(by: Duration): IO[StoreError, Unit]
 end Events
 
 object Events:
@@ -53,9 +53,9 @@ object Events:
   def maintain: ZIO[Env, Nothing, Unit] =
     ZIO.serviceWithZIO[Events](_.maintain)
 
-  /** Extend healthy subscriptions. A test calls this after a delivery, or after restoring a snapshot. */
-  def renewHealthy(by: Duration): ZIO[Events, StoreError, Unit] =
-    ZIO.serviceWithZIO[Events](_.renewHealthy(by))
+  /** Extend every live registration. A test calls this after a delivery, a failure, or a restore. */
+  def renew(by: Duration): ZIO[Events, StoreError, Unit] =
+    ZIO.serviceWithZIO[Events](_.renew(by))
 
   /** Production loop. A test does not install it. */
   def maintained: ZIO[Env & Scope, Nothing, Unit] =

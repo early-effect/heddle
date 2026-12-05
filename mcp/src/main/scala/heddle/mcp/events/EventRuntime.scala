@@ -2,7 +2,7 @@ package heddle.mcp.events
 
 import heddle.mcp.protocol.{ClientRequest, EventName, RpcError}
 import zio.json.ast.Json
-import zio.{Chunk, Clock, Duration, Exit, IO, Queue, Random, Ref, Scope, Semaphore, UIO, URIO, ZIO, ZLayer}
+import zio.{Chunk, Clock, Config, Duration, Exit, IO, Queue, Random, Ref, Scope, Semaphore, UIO, URIO, ZIO, ZLayer}
 
 import java.time.Instant
 
@@ -15,11 +15,12 @@ private[heddle] object EventRuntime:
       policy: TtlPolicy,
       verification: VerificationPolicy,
       allow: (Principal, EventName, Json.Obj) => UIO[Boolean],
-  ): ZLayer[Any, Nothing, Events] =
+  ): ZLayer[Any, Config.Error, Events] =
     ZLayer.scoped {
       for
-        store <- SubscriptionStore.openMemory(policy.maxSubscriptions)
-        live  <- assemble(decls, policy, verification, allow, store, EventLog.LogState.empty)
+        silence <- ZIO.config(NoAcceptedDelivery.descriptor)
+        store   <- SubscriptionStore.openMemory(policy.maxSubscriptions)
+        live    <- assemble(decls, policy, verification, allow, silence.duration, store, EventLog.LogState.empty)
       yield live
     }
 
@@ -28,14 +29,15 @@ private[heddle] object EventRuntime:
       policy: TtlPolicy,
       verification: VerificationPolicy,
       allow: (Principal, EventName, Json.Obj) => UIO[Boolean],
-  ): ZLayer[SubscriptionStore, StoreError, Events] =
+  ): ZLayer[SubscriptionStore, StoreError | Config.Error, Events] =
     ZLayer.scoped {
       for
+        silence <- ZIO.config(NoAcceptedDelivery.descriptor)
         store   <- ZIO.service[SubscriptionStore]
         loaded  <- store.snapshot
         at      <- Clock.instant
         initial <- ZIO.fromEither(EventLog.restore(decls, loaded, at))
-        live    <- assemble(decls, policy, verification, allow, store, initial)
+        live    <- assemble(decls, policy, verification, allow, silence.duration, store, initial)
       yield live
     }
 
@@ -44,6 +46,7 @@ private[heddle] object EventRuntime:
       policy: TtlPolicy,
       verification: VerificationPolicy,
       allow: (Principal, EventName, Json.Obj) => UIO[Boolean],
+      silence: Duration,
       store: SubscriptionStore,
       initial: EventLog.LogState,
   ): ZIO[Scope, Nothing, Events] =
@@ -52,7 +55,7 @@ private[heddle] object EventRuntime:
       gate    <- Semaphore.make(1)
       arms    <- Ref.make(Map.empty[String, Scope.Closeable])
       expired <- Queue.unbounded[String]
-      live = Live(decls, policy, verification, allow, state, gate, store, arms, expired)
+      live = Live(decls, policy, verification, allow, silence, state, gate, store, arms, expired)
       _ <- ZIO.foreachDiscard(initial.subs)(sub => live.arm(sub.id))
       _ <- live.supervise.forkScoped
       _ <- ZIO.addFinalizer(live.preserveAll)
@@ -63,6 +66,7 @@ private[heddle] object EventRuntime:
       policy: TtlPolicy,
       verification: VerificationPolicy,
       allow: (Principal, EventName, Json.Obj) => UIO[Boolean],
+      silence: Duration,
       state: Ref[EventLog.LogState],
       gate: Semaphore,
       store: SubscriptionStore,
@@ -75,7 +79,7 @@ private[heddle] object EventRuntime:
     def poll(who: Option[Principal], request: ClientRequest.PollEvents): UIO[Either[RpcError, Json.Obj]] =
       now.flatMap { at =>
         looseM { current =>
-          val kept = EventLog.housekeep(current, decls, at)
+          val kept = EventLog.housekeep(current, decls, at, policy, silence)
           decls.find(_.name == request.name) match
             case None        => ZIO.succeed((kept, Left(RpcError.NotFound(Some("event")))))
             case Some(event) =>
@@ -83,11 +87,11 @@ private[heddle] object EventRuntime:
                 case Left(error) => ZIO.succeed((kept, Left(error)))
                 case Right(_)    =>
                   who match
-                    case None            => ZIO.succeed(EventLog.poll(kept, decls, event, request, at))
+                    case None            => ZIO.succeed(EventLog.poll(kept, decls, event, request, at, policy, silence))
                     case Some(principal) =>
                       allow(principal, event.name, request.arguments).map { ok =>
                         if !ok then (kept, Left(RpcError.Forbidden(None)))
-                        else EventLog.poll(kept, decls, event, request, at)
+                        else EventLog.poll(kept, decls, event, request, at, policy, silence)
                       }
         }
       }
@@ -100,7 +104,7 @@ private[heddle] object EventRuntime:
         at    <- now
         nonce <- token
         step  <- strictM { current =>
-          val (kept, pre) = EventLog.prelude(current, decls, request, who, at)
+          val (kept, pre) = EventLog.prelude(current, decls, request, who, at, policy, silence)
           pre match
             case EventLog.Prelude.Stop(error)           => ZIO.succeed((kept, EventLog.SubscribeStep.Failed(error)))
             case EventLog.Prelude.Ask(event, principal) =>
@@ -118,7 +122,8 @@ private[heddle] object EventRuntime:
             drain(id, EventLog.Batch) *> loose { current =>
               EventLog.subOf(current, id) match
                 case None      => (current, Left(RpcError.NotFound(Some("subscription"))))
-                case Some(sub) => (current, Right(EventLog.subscribeResult(sub, truncated, refreshed)))
+                case Some(sub) =>
+                  (current, Right(EventLog.subscribeResult(sub, truncated, refreshed, policy, silence)))
             }
       yield out
 
@@ -130,19 +135,19 @@ private[heddle] object EventRuntime:
         strictM { current =>
           who match
             case None =>
-              val kept = EventLog.housekeep(current, decls, at)
+              val kept = EventLog.housekeep(current, decls, at, policy, silence)
               ZIO.succeed((kept, Left(RpcError.Forbidden(None))))
             case Some(principal) =>
               decls.find(_.name == request.name) match
                 case None =>
-                  val kept = EventLog.housekeep(current, decls, at)
+                  val kept = EventLog.housekeep(current, decls, at, policy, silence)
                   ZIO.succeed((kept, Left(RpcError.NotFound(Some("event")))))
                 case Some(event) =>
                   allow(principal, event.name, request.arguments).map { ok =>
                     if !ok then
-                      val kept = EventLog.housekeep(current, decls, at)
+                      val kept = EventLog.housekeep(current, decls, at, policy, silence)
                       (kept, Left(RpcError.Forbidden(None)))
-                    else EventLog.unsubscribe(current, decls, principal, request, at)
+                    else EventLog.unsubscribe(current, decls, principal, request, at, policy, silence)
                   }
         }.catchAll(error => ZIO.succeed(Left(asRpc(error))))
       }
@@ -156,7 +161,7 @@ private[heddle] object EventRuntime:
       for
         clockNow <- now
         stored   <- strict { current =>
-          EventLog.append(current, decls, name, eventId, data, at, clockNow) match
+          EventLog.append(current, decls, name, eventId, data, at, clockNow, policy, silence) match
             case Left(error) => (current, Left(error))
             case Right(next) => (next, Right(()))
         }.mapError(_ => EmitError.NotDurable)
@@ -166,12 +171,12 @@ private[heddle] object EventRuntime:
 
     def maintain: URIO[WebhookTransport, Unit] =
       now.flatMap { at =>
-        loose { current => (EventLog.housekeep(current, decls, at), ()) }
+        loose { current => (EventLog.housekeep(current, decls, at, policy, silence), ()) }
       } *> drainAll
 
-    def renewHealthy(by: Duration): IO[StoreError, Unit] =
+    def renew(by: Duration): IO[StoreError, Unit] =
       now.flatMap { at =>
-        strict { current => (EventLog.renewHealthy(current, decls, by, at), ()) }
+        strict { current => (EventLog.renew(current, decls, by, at, policy, silence), ()) }
       }
 
     private[EventRuntime] def arm(id: String): UIO[Unit] =
@@ -225,21 +230,28 @@ private[heddle] object EventRuntime:
           at    <- now
           next  <- claimOne(subId, stamp, at)
           _     <- next match
-            case None          => ZIO.unit
-            case Some(sending) => deliver(subId, sending) *> drain(subId, budget - 1)
+            case (None, notes)          => logNotices(notes)
+            case (Some(sending), notes) => logNotices(notes) *> deliver(subId, sending) *> drain(subId, budget - 1)
         yield ()
 
-    private def claimOne(subId: String, stamp: String, at: Instant): UIO[Option[EventLog.Sending]] =
+    private def claimOne(
+        subId: String,
+        stamp: String,
+        at: Instant,
+    ): UIO[(Option[EventLog.Sending], Chunk[EventLog.Notice])] =
       looseM { current =>
         current.subs.find(_.id == subId) match
-          case None      => ZIO.succeed((current, None))
+          case None      => ZIO.succeed((current, (None, Chunk.empty)))
           case Some(sub) =>
             EventName.from(sub.name) match
               case Left(_) =>
-                ZIO.succeed(EventLog.claim(current, policy, decls, subId, stamp, at, allowed = false))
+                val (next, sending, notes) =
+                  EventLog.claim(current, policy, decls, subId, stamp, at, allowed = false)
+                ZIO.succeed((next, (sending, notes)))
               case Right(name) =>
                 allow(Principal(sub.principal), name, sub.arguments).map { ok =>
-                  EventLog.claim(current, policy, decls, subId, stamp, at, ok)
+                  val (next, sending, notes) = EventLog.claim(current, policy, decls, subId, stamp, at, ok)
+                  (next, (sending, notes))
                 }
       }
 
@@ -250,10 +262,14 @@ private[heddle] object EventRuntime:
           loose { current => (EventLog.clearBusy(current, subId, sending.webhookId), ()) } *> ZIO.failCause(cause),
         result =>
           now.flatMap { at =>
-            loose { current =>
-              val outcome = result.fold(EventLog.outcomeOf, EventLog.outcomeOf)
-              (EventLog.settle(current, policy, subId, sending.webhookId, outcome, at), ())
-            }
+            strict { current =>
+              val outcome       = result.fold(EventLog.outcomeOf, EventLog.outcomeOf)
+              val (next, notes) = EventLog.settle(current, policy, subId, sending.webhookId, outcome, at)
+              (next, notes)
+            }.foldZIO(
+              _ => loose { current => (EventLog.clearBusy(current, subId, sending.webhookId), ()) },
+              logNotices,
+            )
           },
       )
 
@@ -263,12 +279,12 @@ private[heddle] object EventRuntime:
     private def onExpired(id: String): UIO[Unit] =
       now.flatMap { at =>
         loose { current =>
-          current.subs.find(_.id == id) match
-            case Some(sub) if sub.until.isAfter(at) => (current, true)
-            case Some(_)                            => (current.copy(subs = current.subs.filterNot(_.id == id)), false)
-            case None                               => (current, false)
-        }.flatMap { live =>
-          if live then rewatch(id) else disarm(id)
+          val kept     = EventLog.housekeep(current, decls, at, policy, silence)
+          val deadline = kept.subs.find(_.id == id).map(sub => EventLog.expiresAt(sub, policy, silence))
+          (kept, deadline)
+        }.flatMap {
+          case None         => disarm(id)
+          case Some(moment) => store.touch(id, moment) *> rewatch(id)
         }
       }
 
@@ -292,10 +308,10 @@ private[heddle] object EventRuntime:
       val afterIds  = after.subs.map(_.id).toSet
       for
         _ <- ZIO.foreachDiscard(beforeIds.filterNot(afterIds.contains))(disarm)
-        _ <- ZIO.foreachDiscard(after.subs.filterNot(sub => beforeIds.contains(sub.id)))(sub => arm(sub.id))
-        _ <- ZIO.foreachDiscard(after.subs.filter(sub => beforeIds.contains(sub.id))) { sub =>
-          store.touch(sub.id, sub.until)
+        _ <- ZIO.foreachDiscard(after.subs) { sub =>
+          store.touch(sub.id, EventLog.expiresAt(sub, policy, silence))
         }
+        _ <- ZIO.foreachDiscard(after.subs.filterNot(sub => beforeIds.contains(sub.id)))(sub => arm(sub.id))
       yield ()
 
     private def strict[A](f: EventLog.LogState => (EventLog.LogState, A)): IO[StoreError, A] =
@@ -333,8 +349,30 @@ private[heddle] object EventRuntime:
       }
 
     private def save(current: EventLog.LogState, next: EventLog.LogState): IO[StoreError, Unit] =
-      if EventLog.snapshot(current) == EventLog.snapshot(next) then state.set(next)
-      else store.replace(EventLog.snapshot(next)) *> realign(current, next) *> state.set(next)
+      val removed = current.subs.filterNot(sub => next.subs.exists(_.id == sub.id))
+      val stored  =
+        if EventLog.snapshot(current) == EventLog.snapshot(next) then state.set(next)
+        else store.replace(EventLog.snapshot(next)) *> realign(current, next) *> state.set(next)
+      stored *> logExpired(removed)
+
+    private def logNotices(notes: Chunk[EventLog.Notice]): UIO[Unit] =
+      ZIO.foreachDiscard(notes) {
+        case EventLog.Notice.Failed(id, name, cursor, reason) =>
+          ZIO.logWarning(s"event delivery failed id=$id name=$name cursor=$cursor reason=$reason")
+        case EventLog.Notice.GaveUp(id, name, cursor, reason) =>
+          ZIO.logWarning(s"event delivery gave up id=$id name=$name cursor=$cursor reason=$reason")
+      }
+
+    private def logExpired(removed: Vector[EventLog.Sub]): UIO[Unit] =
+      now.flatMap { at =>
+        ZIO.foreachDiscard(removed) { sub =>
+          EventLog.expiryReason(sub, at, policy, silence) match
+            case None =>
+              ZIO.unit
+            case Some(reason) =>
+              ZIO.logWarning(s"event subscription expired id=${sub.id} name=${sub.name} reason=$reason")
+        }
+      }
 
     private def asRpc(error: StoreError): RpcError =
       error match

@@ -20,8 +20,8 @@ enum StoreError:
   case Capacity(limit: Int)
   case Restore(reason: String)
 
-/** One webhook subscription as stored. `lastDeliveryAt` is present only after a delivery succeeded. Header values and
-  * the secret are omitted from `toString`.
+/** One webhook subscription as stored. `lastDeliveryAt` is present only after a delivery succeeded. `cursor` is the
+  * last sequence the receiver accepted. Header values and the secret are omitted from `toString`.
   */
 final case class StoredSubscription private (
     id: String,
@@ -33,9 +33,18 @@ final case class StoredSubscription private (
     secret: Chunk[Byte],
     headers: DeliveryHeaders,
     lastDeliveryAt: Option[Instant],
+    createdAt: Option[Instant],
+    cursor: Long,
+    lastError: Option[String],
+    nextRetry: Option[Instant],
+    pendingSince: Option[Instant],
 ):
+  def withRefresh(refreshBefore: Instant): StoredSubscription =
+    copy(refreshBefore = refreshBefore)
+
   override def toString: String =
-    s"StoredSubscription($id,$principal,$url,$name,$refreshBefore,$lastDeliveryAt)"
+    s"StoredSubscription($id,$principal,$url,$name,$refreshBefore,$lastDeliveryAt,$cursor)"
+end StoredSubscription
 
 object StoredSubscription:
   private[events] def trusted(
@@ -48,14 +57,43 @@ object StoredSubscription:
       secret: Chunk[Byte],
       headers: DeliveryHeaders,
       lastDeliveryAt: Option[Instant],
+      createdAt: Option[Instant] = None,
+      cursor: Long = 0L,
+      lastError: Option[String] = None,
+      nextRetry: Option[Instant] = None,
+      pendingSince: Option[Instant] = None,
   ): StoredSubscription =
-    StoredSubscription(id, principal, url, name, arguments, refreshBefore, secret, headers, lastDeliveryAt)
+    StoredSubscription(
+      id,
+      principal,
+      url,
+      name,
+      arguments,
+      refreshBefore,
+      secret,
+      headers,
+      lastDeliveryAt,
+      createdAt,
+      cursor,
+      lastError,
+      nextRetry,
+      pendingSince,
+    )
 
-/** The high-water sequence of one event ring. Bodies are not stored. The next sequence is `head + 1`. */
+/** The high-water sequence of one event name. Bodies live in the journal. The next sequence is `head + 1`. */
 final case class RingHead(name: String, head: Long)
 
-/** Subscriptions plus ring heads. A missing `lastDeliveryAt` means no successful delivery has been stored. */
-final case class EventSnapshot(subscriptions: Vector[StoredSubscription], heads: Vector[RingHead])
+/** One retained occurrence. A sequence the journal no longer has is a gap, not a skip. */
+final case class StoredEvent(name: String, seq: Long, eventId: String, at: Instant, data: Json)
+
+/** Subscriptions, ring heads, and the retained journal. A missing `lastDeliveryAt` means no delivery has been accepted.
+  * A missing `cursor` is `0`. A missing `createdAt` starts the cap when the row is restored.
+  */
+final case class EventSnapshot(
+    subscriptions: Vector[StoredSubscription],
+    heads: Vector[RingHead],
+    journal: Vector[StoredEvent] = Vector.empty,
+)
 
 object EventSnapshot:
   val empty: EventSnapshot = EventSnapshot(Vector.empty, Vector.empty)
@@ -66,29 +104,28 @@ object EventSnapshot:
       case head if head.name.nonEmpty && head.head > 0L =>
         Json.Obj("name" -> Json.Str(head.name), "head" -> Json.Num(BigDecimal(head.head)))
     }))
-    Json.Obj("subscriptions" -> subscriptions, "heads" -> heads).toJson
+    val journal = Json.Arr(Chunk.fromIterable(snapshot.journal.map(encodeEvent)))
+    Json.Obj("subscriptions" -> subscriptions, "heads" -> heads, "journal" -> journal).toJson
 
   def decode(raw: String): Either[StoreError, EventSnapshot] =
     raw.fromJson[Json] match
       case Left(_)              => Left(StoreError.Undecodable)
       case Right(obj: Json.Obj) =>
-        (elements(obj, "subscriptions"), elements(obj, "heads")) match
-          case (Some(subs), Some(heads)) =>
-            Right(EventSnapshot(collect(subs, subscription), collect(heads, ringHead)))
+        (elements(obj, "subscriptions"), elements(obj, "heads"), elements(obj, "journal")) match
+          case (Some(subs), Some(heads), Some(journal)) =>
+            Right(EventSnapshot(collect(subs, subscription), collect(heads, ringHead), collect(journal, storedEvent)))
           case _ => Left(StoreError.Undecodable)
       case Right(_) => Left(StoreError.Undecodable)
 
-  /** Drop expired rows, invalid heads, and duplicate ids. Over capacity, evict or fail. */
-  def prepare(
-      snapshot: EventSnapshot,
-      now: Instant,
-      capacity: Int,
-      evict: Boolean,
-  ): Either[StoreError, EventSnapshot] =
-    val live  = merge(snapshot.subscriptions).filter(_.refreshBefore.isAfter(now))
-    val heads = cleanHeads(snapshot.heads)
-    if live.length <= capacity then Right(EventSnapshot(live, heads))
-    else if evict then Right(EventSnapshot(prefer(live, capacity), heads))
+  /** Drop duplicate ids and invalid heads. A passed `refreshBefore` stays: that instant is a lease, not an ending. Over
+    * capacity, evict or fail.
+    */
+  def prepare(snapshot: EventSnapshot, capacity: Int, evict: Boolean): Either[StoreError, EventSnapshot] =
+    val live    = merge(snapshot.subscriptions)
+    val heads   = cleanHeads(snapshot.heads)
+    val journal = cleanJournal(snapshot.journal)
+    if live.length <= capacity then Right(EventSnapshot(live, heads, journal))
+    else if evict then Right(EventSnapshot(prefer(live, capacity), heads, journal))
     else Left(StoreError.Capacity(capacity))
 
   private def encodeSub(sub: StoredSubscription): Json.Obj =
@@ -104,10 +141,32 @@ object EventSnapshot:
     val delivered = sub.lastDeliveryAt.fold(Chunk.empty[(String, Json)]) { at =>
       Chunk("lastDeliveryAt" -> Json.Str(at.toString))
     }
+    val created = sub.createdAt.fold(Chunk.empty[(String, Json)]) { at =>
+      Chunk("createdAt" -> Json.Str(at.toString))
+    }
+    val cursor = Chunk("cursor" -> Json.Num(BigDecimal(sub.cursor)))
+    val error  = sub.lastError.fold(Chunk.empty[(String, Json)]) { reason =>
+      Chunk("lastError" -> Json.Str(reason))
+    }
+    val retry = sub.nextRetry.fold(Chunk.empty[(String, Json)]) { at =>
+      Chunk("nextRetry" -> Json.Str(at.toString))
+    }
+    val pending = sub.pendingSince.fold(Chunk.empty[(String, Json)]) { at =>
+      Chunk("pendingSince" -> Json.Str(at.toString))
+    }
     val headers =
       if sub.headers.isEmpty then Chunk.empty[(String, Json)]
       else Chunk("headers" -> Json.Obj(sub.headers.entries.map((name, value) => name -> Json.Str(value))))
-    Json.Obj(base ++ delivered ++ headers)
+    Json.Obj(base ++ delivered ++ created ++ cursor ++ error ++ retry ++ pending ++ headers)
+
+  private def encodeEvent(event: StoredEvent): Json.Obj =
+    Json.Obj(
+      "name"    -> Json.Str(event.name),
+      "seq"     -> Json.Num(BigDecimal(event.seq)),
+      "eventId" -> Json.Str(event.eventId),
+      "at"      -> Json.Str(event.at.toString),
+      "data"    -> event.data,
+    )
 
   private def secretText(secret: Chunk[Byte]): String =
     "whsec_" + Base64.getEncoder.encodeToString(secret.toArray)
@@ -140,6 +199,11 @@ object EventSnapshot:
           secret  <- text(obj, "secret").flatMap(raw => WebhookSecret.from(raw).toOption)
           headers <- headersOf(obj)
           last    <- lastOf(obj)
+          created <- optionalInstant(obj, "createdAt")
+          cursor  <- cursorOf(obj)
+          error   <- optionalText(obj, "lastError")
+          retry   <- optionalInstant(obj, "nextRetry")
+          pending <- optionalInstant(obj, "pendingSince")
         yield StoredSubscription.trusted(
           id,
           principal,
@@ -150,6 +214,11 @@ object EventSnapshot:
           secret.bytes,
           headers,
           last,
+          created,
+          cursor,
+          error,
+          retry,
+          pending,
         )
       case _ => None
 
@@ -159,10 +228,40 @@ object EventSnapshot:
       case Some(json) => DeliveryHeaders.parse(json).toOption
 
   private def lastOf(obj: Json.Obj): Option[Option[Instant]] =
-    obj.get("lastDeliveryAt") match
+    optionalInstant(obj, "lastDeliveryAt")
+
+  private def optionalInstant(obj: Json.Obj, key: String): Option[Option[Instant]] =
+    obj.get(key) match
       case None | Some(Json.Null) => Some(None)
       case Some(Json.Str(raw))    => Try(Instant.parse(raw)).toOption.map(at => Some(at))
       case Some(_)                => None
+
+  private def optionalText(obj: Json.Obj, key: String): Option[Option[String]] =
+    obj.get(key) match
+      case None | Some(Json.Null) => Some(None)
+      case Some(Json.Str(value))  => Some(Option.when(value.nonEmpty)(value))
+      case Some(_)                => None
+
+  private def cursorOf(obj: Json.Obj): Option[Long] =
+    obj.get("cursor") match
+      case None | Some(Json.Null) => Some(0L)
+      case Some(Json.Num(number)) => Try(number.longValueExact).toOption.filter(_ >= 0L)
+      case Some(Json.Str(raw))    => raw.toLongOption.filter(_ >= 0L)
+      case Some(_)                => None
+
+  private def storedEvent(json: Json): Option[StoredEvent] =
+    json match
+      case obj: Json.Obj =>
+        for
+          name <- text(obj, "name").filter(_.nonEmpty)
+          seq  <- obj.get("seq") match
+            case Some(Json.Num(number)) => Try(number.longValueExact).toOption.filter(_ > 0L)
+            case _                      => None
+          eventId <- text(obj, "eventId").filter(_.nonEmpty)
+          at      <- text(obj, "at").flatMap(raw => Try(Instant.parse(raw)).toOption)
+          data    <- obj.get("data")
+        yield StoredEvent(name, seq, eventId, at, data)
+      case _ => None
 
   private def ringHead(json: Json): Option[RingHead] =
     json match
@@ -206,4 +305,12 @@ object EventSnapshot:
         RingHead(name, group.foldLeft(0L)((acc, head) => math.max(acc, head.head)))
       }
       .sortBy(_.name)
+
+  private def cleanJournal(events: Vector[StoredEvent]): Vector[StoredEvent] =
+    val kept = events.filter(event => event.name.nonEmpty && event.seq > 0L && event.eventId.nonEmpty)
+    kept
+      .groupBy(event => (event.name, event.seq))
+      .toVector
+      .flatMap((_, group) => group.lastOption)
+      .sortBy(event => (event.name, event.seq))
 end EventSnapshot
