@@ -73,7 +73,7 @@ object EventsSpec extends ZIOSpecDefault:
 
   private def run[E, A](mcp: Mcp[Events.Env])(
       program: ZIO[Events.Env & Stubbed[WebhookTransport], E, A]
-  ): ZIO[Any, E, A] =
+  ): ZIO[Any, E | Config.Error, A] =
     program.provide(mcp.eventsLayer ++ stubbed[WebhookTransport])
 
   private def echoing(calls: Ref[Chunk[WebhookCall]])(
@@ -640,8 +640,8 @@ object EventsSpec extends ZIOSpecDefault:
               _     <- emit("e2", "edit")
               seen  <- calls.get
             yield assertTrue(
-              occurrences(seen).length == 2,
-              occurrences(seen).map(_.body).exists(_.contains("e2")),
+              occurrences(seen).count(_.body.contains("\"eventId\":\"e1\"")) >= 2,
+              occurrences(seen).exists(_.body.contains("\"eventId\":\"e2\"")),
             )
           }
         yield retry && gone
