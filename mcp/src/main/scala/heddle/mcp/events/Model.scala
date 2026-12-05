@@ -199,8 +199,9 @@ object VerificationPolicy:
 
 /** How long a registration may keep an outstanding delivery that the receiver has not accepted.
   *
-  * The layer reads [[descriptor]]. A missing key is [[Default]]. Zero, a negative duration, or a value that is not a
-  * duration fails the layer: an unreadable window does not fall open.
+  * The layer reads [[NoAcceptedDelivery$.descriptor descriptor]]. A missing key is
+  * [[NoAcceptedDelivery$.Default Default]]. Zero, a negative duration, or a value that is not a duration fails the
+  * layer: an unreadable window does not fall open.
   */
 opaque type NoAcceptedDelivery = Duration
 
