@@ -236,7 +236,7 @@ object SubscriptionRestoreSpec extends ZIOSpecDefault:
         yield assertTrue(ids(back).contains(row.id))
       }
     },
-    test("loading a file drops expired, undecodable, and invalid heads") {
+    test("loading a file keeps a passed refresh time and drops an undecodable row and invalid heads") {
       ZIO.scoped {
         for
           _   <- TestClock.setTime(Start)
@@ -249,18 +249,18 @@ object SubscriptionRestoreSpec extends ZIOSpecDefault:
           text <- ZIO.attempt(Files.readString(path, StandardCharsets.UTF_8))
           disk <- readSnap(path)
         yield assertTrue(
-          ids(back) == Chunk("sub_good"),
-          ids(disk) == Chunk("sub_good"),
+          ids(back) == Chunk("sub_good", "sub_old"),
+          ids(disk) == Chunk("sub_good", "sub_old"),
           !text.contains("nope"),
           !text.contains("sub_bad"),
-          !text.contains("sub_old"),
+          text.contains("sub_old"),
           disk.heads.exists(head => head.name == Name && head.head == 4L),
           disk.heads.exists(head => head.name == "other" && head.head == 2L),
           !disk.heads.exists(_.head < 0L),
         )
       }
     },
-    test("a write drops an expired subscription") {
+    test("a write keeps a subscription whose refresh time has passed") {
       ZIO.scoped {
         for
           _   <- TestClock.setTime(Start)
@@ -272,7 +272,7 @@ object SubscriptionRestoreSpec extends ZIOSpecDefault:
             .serviceWithZIO[SubscriptionStore](_.replace(EventSnapshot(Vector(live, dead), Vector(RingHead(Name, 3L)))))
             .provide(SubscriptionStore.file(path.toString, 8))
           disk <- readSnap(path)
-        yield assertTrue(ids(disk) == Chunk("sub_live"), disk.heads.exists(_.head == 3L))
+        yield assertTrue(ids(disk) == Chunk("sub_live", "sub_dead"), disk.heads.exists(_.head == 3L))
       }
     },
     test("a restart keeps the subscription id and serves the next event at head + 1") {

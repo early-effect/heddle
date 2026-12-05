@@ -7,9 +7,9 @@ import java.time.Instant
 /** Durable subscriptions, ring heads, and the retained event journal. The default layer is memory. A file layer is
   * opt-in and JVM-only.
   *
-  * Each retained subscription is tied to the current scope and to its `refreshBefore`. The entry is dropped when that
-  * scope closes, unless `markKept` ran, and when the refresh time passes. Capacity is the most live rows the store will
-  * accept.
+  * Each retained subscription is tied to the current scope. The entry is dropped when that scope closes, unless
+  * `markKept` ran. `retain` also watches `refreshBefore` and drops the row when that time passes. A snapshot write does
+  * not: a passed refresh time stays. Capacity is the most rows the store will accept.
   */
 trait SubscriptionStore:
   def snapshot: IO[StoreError, EventSnapshot]
@@ -47,8 +47,7 @@ object SubscriptionStore:
       decoded <- loaded match
         case None      => ZIO.succeed(EventSnapshot.empty)
         case Some(raw) => ZIO.fromEither(EventSnapshot.decode(raw))
-      at     <- Clock.instant
-      pruned <- ZIO.fromEither(EventSnapshot.prepare(decoded, at, cap, evict = true))
+      pruned <- ZIO.fromEither(EventSnapshot.prepare(decoded, cap, evict = true))
       encoded = EventSnapshot.encode(pruned)
       _ <- loaded match
         case Some(raw) if raw != encoded => journal.save(encoded)
@@ -177,12 +176,10 @@ object SubscriptionStore:
       closed.get.flatMap { done =>
         if done then ZIO.unit
         else
-          Clock.instant.flatMap { at =>
-            EventSnapshot.prepare(next, at, capacity, evict) match
-              case Left(error)   => ZIO.fail(error)
-              case Right(pruned) =>
-                journal.save(EventSnapshot.encode(pruned)) *> snap.set(pruned) *> install(pruned)
-          }
+          EventSnapshot.prepare(next, capacity, evict) match
+            case Left(error)   => ZIO.fail(error)
+            case Right(pruned) =>
+              journal.save(EventSnapshot.encode(pruned)) *> snap.set(pruned) *> install(pruned)
       }
 
     private[events] def install(next: EventSnapshot): UIO[Unit] =

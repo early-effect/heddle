@@ -158,11 +158,49 @@ object DurableDeliverySpec extends ZIOSpecDefault:
                 ZIO.succeed(DeliveryReply(200, ""))
               )
               _ <- subscribe(Some("live"))
+              _ <- TestClock.adjust(30.seconds)
               _ <- Events.renew(1.hour)
             yield ()
           }
           snap <- readSnap(path)
-        yield assertTrue(snap.subscriptions.headOption.exists(_.refreshBefore == Start.plus(1.minute)))
+          row = snap.subscriptions.headOption
+        yield assertTrue(
+          row.exists(_.refreshBefore == Start.plus(1.minute)),
+          row.exists(_.createdAt.contains(Start)),
+        )
+      }
+    },
+    test("a lapsed grant stays until the cap from creation") {
+      ZIO.scoped {
+        for
+          dir <- scratch
+          path = dir.resolve("subscriptions.json")
+          mcp <- ZIO.fromEither(server()).mapError(_.mkString(","))
+          _   <- TestClock.setTime(Start)
+          mid <- run(mcp, path = Some(path)) {
+            for
+              _ <- stub[WebhookTransport](_.post(any[WebhookCall]))((_: WebhookCall) =>
+                ZIO.succeed(DeliveryReply(200, ""))
+              )
+              _   <- subscribe(None)
+              _   <- TestClock.adjust(31.seconds)
+              _   <- Events.maintain
+              row <- readSnap(path)
+              _   <- TestClock.adjust(30.seconds)
+              _   <- Events.maintain
+            yield row
+          }
+          end  <- readSnap(path)
+          logs <- ZTestLogger.logOutput
+        yield assertTrue(
+          mid.subscriptions.headOption.exists(sub =>
+            sub.createdAt.contains(Start) && sub.refreshBefore == Start.plus(30.seconds)
+          ),
+          end.subscriptions.isEmpty,
+          logs
+            .map(_.message())
+            .exists(line => line.contains("event subscription expired") && line.contains("reason=cap")),
+        )
       }
     },
     test("an unaccepted delivery expires after the silence window and a caught-up registration does not") {
@@ -207,6 +245,36 @@ object DurableDeliverySpec extends ZIOSpecDefault:
             .map(_.message())
             .exists(line => line.contains("event subscription expired") && line.contains("no accepted delivery")),
         )
+      }
+    },
+    test("an authorization pause does not start the silence clock") {
+      ZIO.scoped {
+        for
+          dir <- scratch
+          path = dir.resolve("subscriptions.json")
+          open <- Ref.make(true)
+          mcp  <- ZIO.fromEither(server(open = open.get)).mapError(_.mkString(","))
+          _    <- TestClock.setTime(Start)
+          seen <- run(mcp, shortSilence, Some(path)) {
+            for
+              calls <- Ref.make(Chunk.empty[WebhookCall])
+              _     <- stub[WebhookTransport](_.post(any[WebhookCall])) { (call: WebhookCall) =>
+                calls.update(_ :+ call).as(DeliveryReply(200, ""))
+              }
+              _      <- subscribe(Some("caught"))
+              _      <- emit("caught", "ok")
+              _      <- subscribe(Some("queued"))
+              _      <- open.set(false)
+              _      <- calls.set(Chunk.empty)
+              _      <- emit("queued", "wait")
+              _      <- emit("caught", "later")
+              _      <- TestClock.adjust(2.seconds)
+              _      <- Events.maintain
+              posted <- calls.get
+            yield posted
+          }
+          snap <- readSnap(path)
+        yield assertTrue(seen.isEmpty, snap.subscriptions.length == 2)
       }
     },
     test("the cursor stays put until the receiver accepts") {

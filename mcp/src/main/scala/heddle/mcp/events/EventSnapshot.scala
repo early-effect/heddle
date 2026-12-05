@@ -117,14 +117,11 @@ object EventSnapshot:
           case _ => Left(StoreError.Undecodable)
       case Right(_) => Left(StoreError.Undecodable)
 
-  /** Drop expired rows, invalid heads, and duplicate ids. Over capacity, evict or fail. */
-  def prepare(
-      snapshot: EventSnapshot,
-      now: Instant,
-      capacity: Int,
-      evict: Boolean,
-  ): Either[StoreError, EventSnapshot] =
-    val live    = merge(snapshot.subscriptions).filter(_.refreshBefore.isAfter(now))
+  /** Drop duplicate ids and invalid heads. A passed `refreshBefore` stays: that instant is a lease, not an ending. Over
+    * capacity, evict or fail.
+    */
+  def prepare(snapshot: EventSnapshot, capacity: Int, evict: Boolean): Either[StoreError, EventSnapshot] =
+    val live    = merge(snapshot.subscriptions)
     val heads   = cleanHeads(snapshot.heads)
     val journal = cleanJournal(snapshot.journal)
     if live.length <= capacity then Right(EventSnapshot(live, heads, journal))

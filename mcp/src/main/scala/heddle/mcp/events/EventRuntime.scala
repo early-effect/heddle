@@ -122,7 +122,8 @@ private[heddle] object EventRuntime:
             drain(id, EventLog.Batch) *> loose { current =>
               EventLog.subOf(current, id) match
                 case None      => (current, Left(RpcError.NotFound(Some("subscription"))))
-                case Some(sub) => (current, Right(EventLog.subscribeResult(sub, truncated, refreshed, silence)))
+                case Some(sub) =>
+                  (current, Right(EventLog.subscribeResult(sub, truncated, refreshed, policy, silence)))
             }
       yield out
 
@@ -261,11 +262,14 @@ private[heddle] object EventRuntime:
           loose { current => (EventLog.clearBusy(current, subId, sending.webhookId), ()) } *> ZIO.failCause(cause),
         result =>
           now.flatMap { at =>
-            loose { current =>
+            strict { current =>
               val outcome       = result.fold(EventLog.outcomeOf, EventLog.outcomeOf)
               val (next, notes) = EventLog.settle(current, policy, subId, sending.webhookId, outcome, at)
               (next, notes)
-            }.flatMap(logNotices)
+            }.foldZIO(
+              _ => loose { current => (EventLog.clearBusy(current, subId, sending.webhookId), ()) },
+              logNotices,
+            )
           },
       )
 
@@ -275,10 +279,12 @@ private[heddle] object EventRuntime:
     private def onExpired(id: String): UIO[Unit] =
       now.flatMap { at =>
         loose { current =>
-          val kept = EventLog.housekeep(current, decls, at, policy, silence)
-          (kept, kept.subs.exists(_.id == id))
-        }.flatMap { live =>
-          if live then rewatch(id) else disarm(id)
+          val kept     = EventLog.housekeep(current, decls, at, policy, silence)
+          val deadline = kept.subs.find(_.id == id).map(sub => EventLog.expiresAt(sub, policy, silence))
+          (kept, deadline)
+        }.flatMap {
+          case None         => disarm(id)
+          case Some(moment) => store.touch(id, moment) *> rewatch(id)
         }
       }
 
@@ -302,10 +308,10 @@ private[heddle] object EventRuntime:
       val afterIds  = after.subs.map(_.id).toSet
       for
         _ <- ZIO.foreachDiscard(beforeIds.filterNot(afterIds.contains))(disarm)
-        _ <- ZIO.foreachDiscard(after.subs.filterNot(sub => beforeIds.contains(sub.id)))(sub => arm(sub.id))
-        _ <- ZIO.foreachDiscard(after.subs.filter(sub => beforeIds.contains(sub.id))) { sub =>
-          store.touch(sub.id, sub.until)
+        _ <- ZIO.foreachDiscard(after.subs) { sub =>
+          store.touch(sub.id, EventLog.expiresAt(sub, policy, silence))
         }
+        _ <- ZIO.foreachDiscard(after.subs.filterNot(sub => beforeIds.contains(sub.id)))(sub => arm(sub.id))
       yield ()
 
     private def strict[A](f: EventLog.LogState => (EventLog.LogState, A)): IO[StoreError, A] =

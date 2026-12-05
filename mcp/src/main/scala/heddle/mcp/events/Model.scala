@@ -213,10 +213,13 @@ object NoAcceptedDelivery:
       .nested("heddle", "events")
       .withDefault(Default)
       .mapOrFail { window =>
-        if window.toMillis > 0L then Right(window)
+        if window.compareTo(Duration.Zero) > 0 then Right(window)
         else
           Left(
-            zio.Config.Error.InvalidData(message = "heddle.events.noAcceptedDelivery must be positive")
+            zio.Config.Error.InvalidData(
+              Chunk("heddle", "events", "noAcceptedDelivery"),
+              "heddle.events.noAcceptedDelivery must be positive",
+            )
           )
       }
 

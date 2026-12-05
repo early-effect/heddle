@@ -120,14 +120,22 @@ private[events] object EventLog:
       trimOne(acc, event, now)
     }
 
-  /** Why a registration ended, when it did not unsubscribe. `None` means it is still live. */
+  /** When the registration ends if nobody unsubscribes: the cap from creation, or sooner when a delivery is still
+    * unaccepted. `until` is the lease `renew` moves and is not an ending.
+    */
+  def expiresAt(sub: Sub, policy: TtlPolicy, silence: Duration): Instant =
+    val capAt = plusMillis(sub.createdAt, millis(policy.cap))
+    sub.pendingSince.map(since => plusMillis(since, millis(silence))).filter(_.isBefore(capAt)).getOrElse(capAt)
+
+  /** Why a registration ended, when it did not unsubscribe. `None` means it is still live. A passed lease is not a
+    * reason.
+    */
   def expiryReason(sub: Sub, now: Instant, policy: TtlPolicy, silence: Duration): Option[String] =
     val capAt = plusMillis(sub.createdAt, millis(policy.cap))
-    if !sub.until.isAfter(now) then if !sub.until.isBefore(capAt) then Some("cap") else Some("lease")
-    else
-      sub.pendingSince match
-        case Some(since) if !now.isBefore(plusMillis(since, millis(silence))) => Some("no accepted delivery")
-        case _                                                                => None
+    sub.pendingSince match
+      case Some(since) if !now.isBefore(plusMillis(since, millis(silence))) => Some("no accepted delivery")
+      case _ if !now.isBefore(capAt)                                        => Some("cap")
+      case _                                                                => None
 
   def snapshot(state: LogState): EventSnapshot =
     EventSnapshot(
@@ -211,9 +219,7 @@ private[events] object EventLog:
       acc: Vector[Sub],
   ): Either[StoreError, Vector[Sub]] =
     rest.headOption match
-      case None                                               => Right(acc)
-      case Some(stored) if !stored.refreshBefore.isAfter(now) =>
-        accept(rest.drop(1), decls, series, now, acc)
+      case None         => Right(acc)
       case Some(stored) =>
         acc.find(_.id == stored.id) match
           case Some(prior) if stored.refreshBefore.isBefore(prior.until) =>
@@ -594,7 +600,13 @@ private[events] object EventLog:
       case DeliveryFault.Tls               => RpcError.CallbackEndpointError(CallbackFailure.TlsError)
       case DeliveryFault.Unavailable       => RpcError.Internal("webhook transport is unavailable")
 
-  def subscribeResult(sub: Sub, truncated: Boolean, refreshed: Boolean, silence: Duration): Json.Obj =
+  def subscribeResult(
+      sub: Sub,
+      truncated: Boolean,
+      refreshed: Boolean,
+      policy: TtlPolicy,
+      silence: Duration,
+  ): Json.Obj =
     val cursor = if sub.ephemeral then Json.Null else Json.Str(sub.watermark.toString)
     val base   = Chunk(
       "id"            -> Json.Str(sub.id),
@@ -602,7 +614,8 @@ private[events] object EventLog:
       "cursor"        -> cursor,
       "truncated"     -> Json.Bool(truncated),
     )
-    val status = if refreshed then Chunk("deliveryStatus" -> deliveryStatus(sub, silence)) else Chunk.empty
+    val status =
+      if refreshed then Chunk("deliveryStatus" -> deliveryStatus(sub, policy, silence)) else Chunk.empty
     Json.Obj(base ++ status)
 
   def subOf(state: LogState, id: String): Option[Sub] = state.subs.find(_.id == id)
@@ -914,7 +927,6 @@ private[events] object EventLog:
       sub.copy(
         inflight = None,
         nextRetry = Some(plusMillis(now, backoffMillis(math.max(sub.failures, 1)))),
-        pendingSince = sub.pendingSince.orElse(Some(now)),
       )
 
   private def abandonDue(flight: Flight, policy: TtlPolicy, now: Instant): Boolean =
@@ -930,11 +942,10 @@ private[events] object EventLog:
   private def dropGrace(sub: Sub, now: Instant): Sub =
     sub.copy(previous = sub.previous.filter((_, until) => until.isAfter(now)))
 
-  private def deliveryStatus(sub: Sub, silence: Duration): Json.Obj =
-    val silenceAt = sub.pendingSince.map(since => plusMillis(since, millis(silence)))
-    val expiry    = silenceAt.filter(_.isBefore(sub.until)).getOrElse(sub.until)
-    val retry     = sub.nextRetry.orElse(sub.inflight.filter(!_.busy).map(_.next))
-    val cursor    = if sub.ephemeral then Json.Null else Json.Str(sub.watermark.toString)
+  private def deliveryStatus(sub: Sub, policy: TtlPolicy, silence: Duration): Json.Obj =
+    val expiry = expiresAt(sub, policy, silence)
+    val retry  = sub.nextRetry.orElse(sub.inflight.filter(!_.busy).map(_.next))
+    val cursor = if sub.ephemeral then Json.Null else Json.Str(sub.watermark.toString)
     Json.Obj(
       Chunk(
         "lastAcceptedCursor" -> cursor,
