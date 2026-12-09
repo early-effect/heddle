@@ -23,8 +23,8 @@ Guidance for agents working in **heddle** (`early-effect/heddle`). Scala 3 / ZIO
 | [`build-tooling/`](build-tooling/) | Source plugin: relay, browser assets/check, and docs transcript. |
 | [`mcp-apps-relay/`](mcp-apps-relay/) | JS relay producer (`mcpAppsRelay`), generated source consumed by `mcpAppsHost`. |
 | [`browser-check/`](browser-check/) | Full JS browser link (`browser`) checked for Node dependencies. |
-| [`apps-browser/`](apps-browser/) | Verify-only JVM suite plus `appsBrowserShared`, `appsBrowserView`, `appsBrowserHost`. |
-| [`perfTests/`](perfTests/) | Verify-only JVM performance suite. Explicit local selection, no throughput campaign. |
+| [`apps-browser/`](apps-browser/) | JVM browser suite (Chekhov: Chromium, Firefox, WebKit) plus `appsBrowserShared`, `appsBrowserView`, `appsBrowserHost`. |
+| [`perfTests/`](perfTests/) | JVM leak suite: TCP, descriptors, and heap return to baseline. No throughput campaign. |
 | [`native-tests/`](native-tests/) | One aggregated Native test binary (`nativeTests`). |
 | [`.github/workflows/ci.yml`](.github/workflows/ci.yml) | Generated workflow. Do not hand-edit. |
 
@@ -57,10 +57,12 @@ User JSON is `zio.json.JsonCodec` (`import heddle.*` re-exports it). `.in[A]` an
 ## Commands
 
 Use the repo's pinned `./histos` launcher with JDK 25+. `test` runs selected suites in full; `--quick`
-can skip unchanged suites. A plain test excludes Verify-only modules. Name `appsBrowser` or `perfTests`
-explicitly when proving those lanes. Use `--platform`, not positional platform tokens.
+can skip unchanged suites. Every module is in the suite, `appsBrowser` and `perfTests` included.
+`./histos verify` is what CI runs: the stock checks, `browser-check`, then every suite on every
+platform, in one process. Use `--platform`, not positional platform tokens.
 
 ```bash
+./histos verify
 ./histos graph
 ./histos compile --platform jvm
 ./histos test --platform jvm
@@ -80,9 +82,11 @@ explicitly when proving those lanes. Use `--platform`, not positional platform t
 
 ## CI and publishing
 
-The Histos graph declares formatting, doc checks, JVM suites, dependency/security and workflow checks,
-ship versions/compatibility, JS and Native verify jobs, `browsers`, `browser-check`, and the Specular `docs`
-job. Specular builds the site and links its JS client; use its watched preview, not a static server over
+The Histos graph declares its verification as in-process tasks projected `Together`, so generated
+`ci.yml` runs `merge-tree`, `verify`, `docs`, `pages`, and `dependency-snapshot`. `verify` runs
+formatting, doc checks, dependency/security and workflow checks, ship versions/compatibility,
+`browser-check`, and the full suite on JVM, JS, and Native. Require `verify` and `docs` in branch
+protection. Specular builds the site and links its JS client; use its watched preview, not a static server over
 `target/site`. Browser CI uses the `RunnerTools` Playwright pin and Chekhov's versioned CLI cache.
 Generated `ci.yml` verifies the graph and deploys Pages on a verified default-branch push;
 `histos-pages.yml` provides manual Pages dispatch. `histos-snapshots.yml` handles eligible snapshots,
