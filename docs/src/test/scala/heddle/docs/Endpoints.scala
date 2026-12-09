@@ -261,7 +261,9 @@ singleton. A `given BodyCodec[E]` replaces that body. The statuses stay. OpenAPI
 status with that case's schema. `Client.call` reads the status back to the typed case as
 `CallFailure.Domain(case)`, and MCP returns that JSON body as `isError`. Derived `Schema` follows
 zio-json's default sum encoding; `@jsonDiscriminator`, `@jsonHint`, or a custom
-`JsonCodecConfiguration` change the wire shape without changing the `Schema`.
+`JsonCodecConfiguration` change the wire shape without changing the `Schema`. A renamed field is the
+exception: `@fieldName` names it in the `Schema`, and a `@jsonField` that disagrees does not compile
+(see [Domain is data](domain-is-data.html)).
 """,
       exampleZIO {
         BoxOffice.seed.flatMap { store =>

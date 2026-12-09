@@ -1,9 +1,13 @@
 package heddle
 
 import zio.*
+import zio.json.DecoderOps
 import zio.json.EncoderOps
 import zio.json.ast.Json
+import zio.json.jsonField
 import zio.test.*
+
+final case class Rated(@fieldName("rate_bps") @jsonField("rate_bps") rateBps: Int) derives Schema, JsonCodec
 
 object OpArgsSpec extends ZIOSpecDefault:
   def spec =
@@ -65,6 +69,16 @@ object OpArgsSpec extends ZIOSpecDefault:
               req.query.get("q").contains("x"),
               req.body.text.is(_.some).contains("ada"),
             )
+      ,
+      test("a renamed body field is a tool argument under its wire name, and the body decodes"):
+        val ep = Endpoint.post("rates").in[Rated].out[Item]
+        (OpArgs.inputSchema(ep.doc), OpArgs.request(ep.doc, Json.Obj("rate_bps" -> Json.Num(40)))) match
+          case (Right(SchemaDoc.Object(_, fields, _)), Right(req)) =>
+            assertTrue(
+              fields.map(_.name) == List("rate_bps"),
+              req.body.text.flatMap(_.fromJson[Rated].toOption).contains(Rated(40)),
+            )
+          case other => assertNever(other.toString)
       ,
       test("GET with JSON out is promotable; HTML and event streams are not"):
         val json = Endpoint.get("items").out[Item]

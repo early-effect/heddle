@@ -2,9 +2,12 @@ package heddle.docs
 
 import ascent.*
 import ascent.dsl.*
+import heddle.*
 import heddle.docs.ui.Hub
 import specular.*
 import specular.ziotest.DocSpecSuite
+import zio.*
+import zio.json.*
 import zio.test.*
 
 object Domain extends DocSpecSuite:
@@ -57,5 +60,28 @@ Change the type. Every host moves. That is the point of a compiler.
 [Operations are an AST](operations-are-an-ast.html) turns these types into `Endpoint`s.
 """
     ),
+    section("Renaming a field")(
+      md"""
+A field's schema name is its Scala name unless `@fieldName` gives it another. That name is what
+OpenAPI documents and what MCP reads a tool argument by, so it has to be the name on the wire. A
+derived `JsonCodec` writes it with `@jsonField`, and `Schema.derived` does not compile when a
+`@jsonField` disagrees with the schema name, including a `@jsonField` with no `@fieldName`.
+
+```scala
+final case class Seats(@fieldName("seats_left") @jsonField("seats_left") remaining: Int)
+    derives Schema, JsonCodec
+```
+""",
+      exampleZIO {
+        val names = summon[Schema[Seats]].doc match
+          case SchemaDoc.Object(_, fields, _) => fields.map(_.name)
+          case _                              => Nil
+        ZIO.succeed((names, Seats(12).toJson))
+      }.assert { case (schemaNames, json) =>
+        assertTrue(schemaNames == List("seats_left"), json == """{"seats_left":12}""")
+      },
+    ),
   )
+
+  final case class Seats(@fieldName("seats_left") @jsonField("seats_left") remaining: Int) derives Schema, JsonCodec
 end Domain

@@ -88,6 +88,7 @@ export heddle.endpoint.{
   MediaDoc,
   StatusDoc,
   Schema,
+  fieldName,
   SchemaDoc,
   SchemaField,
   SchemaJson,

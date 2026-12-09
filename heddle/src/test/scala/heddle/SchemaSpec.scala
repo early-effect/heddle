@@ -1,6 +1,9 @@
 package heddle
 
+import scala.compiletime.testing.typeCheckErrors
 import zio.*
+import zio.json.*
+import zio.json.ast.Json
 import zio.test.*
 
 final case class Person(name: String, age: Option[Int]) derives Schema
@@ -176,6 +179,55 @@ object SchemaSpec extends ZIOSpecDefault:
             case SchemaDoc.Object(Some("WideBody"), fields, _) =>
               fields.length == 40 && fields.exists(_.doc == SchemaDoc.Integer(Some("int32")))
             case _ => false)
+        )
+      ,
+      test("@fieldName names the field and its required entry, as the derived codec writes it"):
+        val written = Renamed(1, Some(2)).toJson.fromJson[Json.Obj].map(_.fields.map(_._1).toList)
+        summon[Schema[Renamed]].doc match
+          case SchemaDoc.Object(Some("Renamed"), fields, required) =>
+            assertTrue(
+              fields.map(_.name) == List("wire_id", "limit"),
+              required == List("wire_id"),
+              written == Right(fields.map(_.name)),
+            )
+          case _ => assertTrue(false)
+      ,
+      test("@fieldName renames a field of a payload enum case"):
+        val written = JsonEncoder[Stamped].encodeJson(Stamped.Seen(1L), None).toString
+        val at      = field(summon[Schema[Stamped]].doc, "_at")
+        assertTrue(
+          at.exists(!_.optional),
+          field(summon[Schema[Stamped]].doc, "at").isEmpty,
+          written.contains("\"_at\""),
+        )
+      ,
+      test("a @jsonField the Schema does not name does not compile"):
+        assertTrue(
+          typeCheckErrors("Schema.derived[JsonOnly]").exists(
+            _.message.contains("""Field id of JsonOnly is written as "wire_id" by @jsonField""")
+          ),
+          typeCheckErrors("Schema.derived[JsonOnly]").exists(_.message.contains("""Add @fieldName("wire_id")""")),
+        )
+      ,
+      test("@fieldName and @jsonField that disagree do not compile"):
+        assertTrue(
+          typeCheckErrors("Schema.derived[Disagree]").exists(
+            _.message.contains("""Make @fieldName("schema_id") and @jsonField("wire_id") agree""")
+          )
+        )
+      ,
+      test("two fields with one schema name do not compile"):
+        assertTrue(
+          typeCheckErrors("Schema.derived[Clash]").exists(
+            _.message.contains("""Clash has more than one field named "id" in its Schema""")
+          )
+        )
+      ,
+      test("a @fieldName that is not a string literal does not compile"):
+        assertTrue(
+          typeCheckErrors("Schema.derived[Computed]").exists(
+            _.message.contains("@fieldName on field id of Computed needs a string literal")
+          )
         ),
     ) @@ TestAspect.timeout(5.seconds)
 
@@ -368,4 +420,19 @@ object SchemaSpec extends ZIOSpecDefault:
       f40: Int,
   )
   final case class WideNest(name: String, inner: WideBody) derives Schema
+
+  final case class Renamed(@fieldName("wire_id") @jsonField("wire_id") id: Int, limit: Option[Int])
+      derives Schema,
+        JsonCodec
+
+  enum Stamped derives Schema, JsonCodec:
+    case Seen(@fieldName("_at") @jsonField("_at") at: Long)
+    case Unseen(reason: String)
+
+  final case class JsonOnly(@jsonField("wire_id") id: Int)
+  final case class Disagree(@fieldName("schema_id") @jsonField("wire_id") id: Int)
+  final case class Clash(@fieldName("id") key: Int, id: Int)
+
+  private val computedName = "id"
+  final case class Computed(@fieldName(computedName) id: Int)
 end SchemaSpec
