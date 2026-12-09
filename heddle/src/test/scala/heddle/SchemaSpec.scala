@@ -181,7 +181,7 @@ object SchemaSpec extends ZIOSpecDefault:
             case _ => false)
         )
       ,
-      test("@fieldName names the field and its required entry, as the derived codec writes it"):
+      test("@jsonField names the field and its required entry, as the derived codec writes it"):
         val written = Renamed(1, Some(2)).toJson.fromJson[Json.Obj].map(_.fields.map(_._1).toList)
         summon[Schema[Renamed]].doc match
           case SchemaDoc.Object(Some("Renamed"), fields, required) =>
@@ -192,7 +192,7 @@ object SchemaSpec extends ZIOSpecDefault:
             )
           case _ => assertTrue(false)
       ,
-      test("@fieldName renames a field of a payload enum case"):
+      test("@jsonField renames a field of a payload enum case"):
         val written = JsonEncoder[Stamped].encodeJson(Stamped.Seen(1L), None).toString
         val at      = field(summon[Schema[Stamped]].doc, "_at")
         assertTrue(
@@ -201,18 +201,17 @@ object SchemaSpec extends ZIOSpecDefault:
           written.contains("\"_at\""),
         )
       ,
-      test("a @jsonField the Schema does not name does not compile"):
-        assertTrue(
-          typeCheckErrors("Schema.derived[JsonOnly]").exists(
-            _.message.contains("""Field id of JsonOnly is written as "wire_id" by @jsonField""")
-          ),
-          typeCheckErrors("Schema.derived[JsonOnly]").exists(_.message.contains("""Add @fieldName("wire_id")""")),
-        )
+      test("@fieldName names a field whose codec is not derived from @jsonField"):
+        val schema = field(summon[Schema[SchemaOnly]].doc, "seats_left")
+        val agreed = field(summon[Schema[Agreed]].doc, "wire_id")
+        assertTrue(schema.exists(!_.optional), agreed.exists(!_.optional))
       ,
       test("@fieldName and @jsonField that disagree do not compile"):
         assertTrue(
           typeCheckErrors("Schema.derived[Disagree]").exists(
-            _.message.contains("""Make @fieldName("schema_id") and @jsonField("wire_id") agree""")
+            _.message.contains(
+              """Field id of Disagree is named "schema_id" by @fieldName and written as "wire_id" by @jsonField"""
+            )
           )
         )
       ,
@@ -421,15 +420,14 @@ object SchemaSpec extends ZIOSpecDefault:
   )
   final case class WideNest(name: String, inner: WideBody) derives Schema
 
-  final case class Renamed(@fieldName("wire_id") @jsonField("wire_id") id: Int, limit: Option[Int])
-      derives Schema,
-        JsonCodec
+  final case class Renamed(@jsonField("wire_id") id: Int, limit: Option[Int]) derives Schema, JsonCodec
 
   enum Stamped derives Schema, JsonCodec:
-    case Seen(@fieldName("_at") @jsonField("_at") at: Long)
+    case Seen(@jsonField("_at") at: Long)
     case Unseen(reason: String)
 
-  final case class JsonOnly(@jsonField("wire_id") id: Int)
+  final case class SchemaOnly(@fieldName("seats_left") remaining: Int) derives Schema
+  final case class Agreed(@fieldName("wire_id") @jsonField("wire_id") id: Int) derives Schema
   final case class Disagree(@fieldName("schema_id") @jsonField("wire_id") id: Int)
   final case class Clash(@fieldName("id") key: Int, id: Int)
 

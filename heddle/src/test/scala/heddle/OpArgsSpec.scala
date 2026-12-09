@@ -7,7 +7,7 @@ import zio.json.ast.Json
 import zio.json.jsonField
 import zio.test.*
 
-final case class Rated(@fieldName("rate_bps") @jsonField("rate_bps") rateBps: Int) derives Schema, JsonCodec
+final case class Rated(@jsonField("rate_bps") rateBps: Int) derives Schema, JsonCodec
 
 object OpArgsSpec extends ZIOSpecDefault:
   def spec =

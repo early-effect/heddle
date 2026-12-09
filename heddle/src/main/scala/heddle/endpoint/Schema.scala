@@ -451,8 +451,8 @@ object Schema:
         }
         .distinct
 
-    /** Each field's schema name: its `@fieldName`, else its Scala label. A derived zio-json codec writes `@jsonField`,
-      * so a schema name that disagrees with it does not compile.
+    /** Each field's schema name: its `@fieldName`, else its `@jsonField`, else its Scala label. A `@fieldName` that
+      * disagrees with the field's `@jsonField` does not compile.
       */
     def schemaNames(self: TypeRepr, owner: String, labels: List[String]): List[String] =
       val cls         = self.typeSymbol
@@ -465,19 +465,19 @@ object Schema:
         val on     = annotations.getOrElse(label, Nil)
         val schema = namesFrom(on, TypeRepr.of[fieldName], owner, label)
         val json   = namesFrom(on, TypeRepr.of[zio.json.jsonField], owner, label)
-        val name   = schema match
-          case Nil         => label
-          case List(named) => named
-          case _           => report.errorAndAbort(s"Field $label of $owner has more than one @fieldName")
-        if name.isEmpty then report.errorAndAbort(s"@fieldName on field $label of $owner is empty")
-        json.find(_ != name).foreach { written =>
-          val fix =
-            if schema.isEmpty then s"""Add @fieldName("$written")"""
-            else s"""Make @fieldName("$name") and @jsonField("$written") agree"""
-          report.errorAndAbort(
-            s"""Field $label of $owner is written as "$written" by @jsonField, but its Schema names it "$name". $fix so the schema describes the wire."""
-          )
-        }
+        val name   = (schema, json) match
+          case (List(named), written) =>
+            written.find(_ != named).foreach { other =>
+              report.errorAndAbort(
+                s"""Field $label of $owner is named "$named" by @fieldName and written as "$other" by @jsonField. Make them agree so the schema describes the wire."""
+              )
+            }
+            named
+          case (Nil, List(written)) => written
+          case (Nil, Nil)           => label
+          case (Nil, _)             => report.errorAndAbort(s"Field $label of $owner has more than one @jsonField")
+          case _                    => report.errorAndAbort(s"Field $label of $owner has more than one @fieldName")
+        if name.isEmpty then report.errorAndAbort(s"Field $label of $owner has an empty schema name")
         name
       }
       names.diff(names.distinct).headOption.foreach { clash =>
