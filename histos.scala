@@ -126,7 +126,6 @@ object build extends HistosBuild:
     val perfTests = core(module("perfTests", Jvm)(scala3))
       .dependsOn(heddle)
       .testDependsOn(heddle)
-      .lane(TestLane.Verify)
     val browser = flagged(module("browser", Js)(scala3))
       .in(path"browser-check")
       .dependsOn(heddle, mcp, mcpApps)
@@ -153,7 +152,6 @@ object build extends HistosBuild:
       .in(path"apps-browser")
       .dependsOn(heddle, mcpAppsHost, appsBrowserShared)
       .testDependencies(chekhov, chekhovDriver)
-      .lane(TestLane.Verify)
       .testProvider(TestProvider.Zio.properties(SystemProperty("chekhov.browsers=chromium,firefox,webkit")))
     val nativeTests = tested(module("nativeTests", Native)(scala3))
       .in(path"native-tests")
@@ -240,19 +238,13 @@ object build extends HistosBuild:
       .scalafmt
       .docCheck
       .verify(
-        VerifyTask(
-          JobName("browsers"),
-          VerifyRun.Tests(
-            TestSelection(TestTargets.Named(ProjectName("appsBrowser"), Nil), PlatformSelection.only(Jvm))
-          ),
-        )
-      )
-      .verify(
-        VerifyTask(
+        VerifyTask.InProcess(
           JobName("browser-check"),
-          VerifyRun.PluginBeforeTests(PluginTaskId(TaskSpec.pluginId, TaskName("browser-check"))),
+          VerifyRun.Plugin(PluginTaskId(TaskSpec.pluginId, TaskName("browser-check"))),
         )
       )
+      .verify(VerifyTask.InProcess(JobName("test"), VerifyRun.Tests(TestSelection())))
+      .projectTasksIn(TaskProjection.Together)
       .resolvers(
         Resolver.Maven(RepositoryUrl("https://central.sonatype.com/repository/maven-snapshots/")),
         Resolver.Central,

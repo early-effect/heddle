@@ -266,6 +266,7 @@ The pinned `./histos` launcher needs JDK 25+. Installation snippets on this site
 coordinates, not commands for this checkout.
 
 ```bash
+./histos verify
 ./histos compile --platform jvm
 ./histos test --platform jvm
 ./histos test --platform js

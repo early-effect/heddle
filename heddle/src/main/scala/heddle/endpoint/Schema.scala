@@ -417,10 +417,73 @@ object Schema:
             '{ Schema.CasePlan.Leaf(${ Expr(label) }, ${ planType(tpe, stack, label) }) }
       }
 
-    def fieldPlans(names: List[String], types: List[TypeRepr], stack: List[Frame]): List[Expr[FieldPlan]] =
-      names.zip(types).map { (name, tpe) =>
-        '{ Schema.FieldPlan(${ Expr(name) }, ${ planType(tpe, stack, name) }) }
+    def fieldPlans(
+        names: List[String],
+        labels: List[String],
+        types: List[TypeRepr],
+        stack: List[Frame],
+    ): List[Expr[FieldPlan]] =
+      names.lazyZip(labels).lazyZip(types).toList.map { (name, label, tpe) =>
+        '{ Schema.FieldPlan(${ Expr(name) }, ${ planType(tpe, stack, label) }) }
       }
+
+    def stringArg(annotation: Term): Option[String] =
+      def literal(term: Term): Option[String] =
+        term match
+          case Literal(StringConstant(value)) => Some(value)
+          case NamedArg(_, inner)             => literal(inner)
+          case Typed(inner, _)                => literal(inner)
+          case Inlined(_, Nil, inner)         => literal(inner)
+          case _                              => None
+      annotation match
+        case Apply(_, List(arg)) => literal(arg)
+        case _                   => None
+
+    def namesFrom(annotations: List[Term], annotationType: TypeRepr, owner: String, label: String): List[String] =
+      annotations
+        .filter(_.tpe <:< annotationType)
+        .map { annotation =>
+          stringArg(annotation).getOrElse {
+            report.errorAndAbort(
+              s"@${annotationType.typeSymbol.name} on field $label of $owner needs a string literal, found ${annotation.show}"
+            )
+          }
+        }
+        .distinct
+
+    /** Each field's schema name: its `@fieldName`, else its `@jsonField`, else its Scala label. A `@fieldName` that
+      * disagrees with the field's `@jsonField` does not compile.
+      */
+    def schemaNames(self: TypeRepr, owner: String, labels: List[String]): List[String] =
+      val cls         = self.typeSymbol
+      val annotations =
+        if labels.isEmpty || !cls.isClassDef then Map.empty[String, List[Term]]
+        else
+          (cls.primaryConstructor.paramSymss.flatten.filterNot(_.isTypeParam) ++ cls.caseFields)
+            .groupMapReduce(_.name)(_.annotations)(_ ++ _)
+      val names = labels.map { label =>
+        val on     = annotations.getOrElse(label, Nil)
+        val schema = namesFrom(on, TypeRepr.of[fieldName], owner, label)
+        val json   = namesFrom(on, TypeRepr.of[zio.json.jsonField], owner, label)
+        val name   = (schema, json) match
+          case (List(named), written) =>
+            written.find(_ != named).foreach { other =>
+              report.errorAndAbort(
+                s"""Field $label of $owner is named "$named" by @fieldName and written as "$other" by @jsonField. Make them agree so the schema describes the wire."""
+              )
+            }
+            named
+          case (Nil, List(written)) => written
+          case (Nil, Nil)           => label
+          case (Nil, _)             => report.errorAndAbort(s"Field $label of $owner has more than one @jsonField")
+          case _                    => report.errorAndAbort(s"Field $label of $owner has more than one @fieldName")
+        if name.isEmpty then report.errorAndAbort(s"Field $label of $owner has an empty schema name")
+        name
+      }
+      names.diff(names.distinct).headOption.foreach { clash =>
+        report.errorAndAbort(s"""$owner has more than one field named "$clash" in its Schema""")
+      }
+      names
 
     def enumSum(title: String, groups: List[List[String]]): Expr[Plan] =
       val groupExprs = groups.map(group => Expr.ofList(group.map(Expr(_))))
@@ -432,7 +495,11 @@ object Schema:
         enumSum(info.label, info.elems.zip(info.labels).map((tpe, label) => leafGroup(tpe, label)))
       else if info.isSum then
         '{ Schema.Plan.WrappedSum(${ Expr(info.label) }, ${ Expr.ofList(casePlans(info.elems, info.labels, next)) }) }
-      else '{ Schema.Plan.Product(${ Expr(info.label) }, ${ Expr.ofList(fieldPlans(info.labels, info.elems, next)) }) }
+      else
+        val names = schemaNames(self, info.label, info.labels)
+        '{
+          Schema.Plan.Product(${ Expr(info.label) }, ${ Expr.ofList(fieldPlans(names, info.labels, info.elems, next)) })
+        }
 
     val self = TypeRepr.of[A].dealias
     val plan = structure(readMirror(mirror.asTerm.tpe), Nil, self)
